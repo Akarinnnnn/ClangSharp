@@ -8,6 +8,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using ClangSharp.Abstractions;
+using ClangSharp.Contexts;
 using ClangSharp.CSharp;
 using static ClangSharp.Interop.CX_CastKind;
 using static ClangSharp.Interop.CX_DeclKind;
@@ -48,9 +49,9 @@ public partial class PInvokeGenerator
             var isMacroDefinitionRecord = false;
 
             var nativeName = GetCursorName(varDecl);
-            if (nativeName.StartsWith("ClangSharpMacro_", StringComparison.Ordinal))
+            if (IsMacroName(nativeName))
             {
-                nativeName = nativeName["ClangSharpMacro_".Length..];
+                nativeName = StripMacroPrefix(nativeName).ToString();
                 isMacroDefinitionRecord = true;
 
                 if (varDecl.Init is null)
@@ -282,9 +283,7 @@ public partial class PInvokeGenerator
 
             _outputBuilder.BeginValue(in desc);
 
-            var assertIsADecl = TryMatchPrevDeclContext<VarDecl, ValueDesc>(out var declCtx, true);
-            Debug.Assert(assertIsADecl);
-            declCtx.UserData = desc;
+            InitializeContextForCurrentCursor<VarDecl, VarDeclContextData>(out _, new() { ValueDesc = desc });
 
             if (varDecl.HasInit)
             {
@@ -349,15 +348,18 @@ public partial class PInvokeGenerator
                 }
             }
 
-            var isPointerInit = false;
+            var vdContextData = new VarDeclContextData();
+            InitializeContextForCurrentCursor<ValueDecl, VarDeclContextData>(out _, vdContextData);
+            var type = varDecl.Type;
+            vdContextData.TargetType = type;
+            var typeName = GetRemappedTypeName(varDecl, context: null, type, out _);
+            vdContextData.TargetTypeRemappedName = typeName;
+
             if (varDecl == firstValueDecl)
             {
-                var type = varDecl.Type;
-                var typeName = GetRemappedTypeName(varDecl, context: null, type, out _);
-
                 if (IsType<PointerType>(varDecl, type) && varDecl.HasInit)
                 {
-                    isPointerInit = true;
+                    vdContextData.IsPointerInit = true;
                     outputBuilder.BeginFixedStatement();
                 }
 
@@ -365,6 +367,7 @@ public partial class PInvokeGenerator
 
                 if (IsType<ArrayType>(varDecl, type))
                 {
+                    vdContextData.IsArrayInit = true;
                     outputBuilder.Write("[]");
                 }
 
@@ -378,6 +381,7 @@ public partial class PInvokeGenerator
                 outputBuilder.Write(" = ");
 
                 var init = varDecl.Init;
+                Debug.Assert(vdContextData.IsInDeclStmt);
 
                 if (IsBareCSharpBooleanValuedExpr(init)
                     && IsType<BuiltinType>(varDecl, varDecl.Type, out var builtinType)
@@ -390,7 +394,7 @@ public partial class PInvokeGenerator
                     Visit(init);
                 }
 
-                if (isPointerInit)
+                if (vdContextData.IsPointerInit)
                 {
                     outputBuilder.EndFixedStatement();
                 }

@@ -359,13 +359,10 @@ public partial class PInvokeGenerator
             Kind = kind,
             Flags = flags,
             Location = enumConstantDecl.Location,
-            WriteCustomAttrs = static context => {
-                (var enumConstantDecl, var generator) = ((EnumConstantDecl, PInvokeGenerator))context;
-
-                generator.WithAttributes(enumConstantDecl);
-                generator.WithUsings(enumConstantDecl);
+            WriteCustomAttrs = _ => {
+                WithAttributes(enumConstantDecl);
+                WithUsings(enumConstantDecl);
             },
-            CustomAttrGeneratorData = (enumConstantDecl, this),
         };
 
         _outputBuilder.BeginValue(in desc);

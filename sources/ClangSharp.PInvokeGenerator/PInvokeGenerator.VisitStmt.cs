@@ -10,7 +10,9 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using ClangSharp.Abstractions;
+using ClangSharp.Contexts;
 using ClangSharp.CSharp;
+using ClangSharp.Interop;
 using static ClangSharp.Interop.CX_CastKind;
 using static ClangSharp.Interop.CX_CharacterKind;
 using static ClangSharp.Interop.CX_StmtClass;
@@ -50,7 +52,7 @@ public partial class PInvokeGenerator
         // directly, so emit the underlying boolean instead.
         var isLogical = binaryOperator.IsLogicalOp;
 
-        // C/C++ allow direct cmp, bitwise, and assignment ops between C style `enum` and intergal types
+        // C/C++ allow direct cmp, bitwise, and assignment ops between C style `enum` and integral types
         // by implicitly adding casts to integral to both expressions.
         // C# does not preform such implicit cast, we have to cast ourselves
         // see example CSteamID::InstancedSet() in steamclientpublic.h
@@ -64,7 +66,7 @@ public partial class PInvokeGenerator
         var rhsIsNullOperand = IsNullOperand(binaryOperator.RHS);
         var lhsIsNullOperand = IsNullOperand(binaryOperator.LHS);
 
-        var isBinaryOpsIntegralSignMixed = IsBinaryOpsIntegralSignMixed(binaryOperator);
+        var isBinaryOpsIntegralSignMixed = IsBinaryOpsIntegralSignsIncompatible(binaryOperator);
 
         VisitBinaryOperatorOperand(binaryOperator.LHS, isAdditive, isLogical, lhsIsNullOperand, isIntegralOperatesEnum);
         outputBuilder.Write(' ');
@@ -100,14 +102,14 @@ public partial class PInvokeGenerator
 
                     break;
                 }
-                // A C enumerator has type int, but it is emitted as a member of its generated enum, which C# cannot shift by
+                // A C enumerator has CXType int, but it is emitted as a member of its generated enum, which C# cannot shift by
                 case Expr when IsStmtAsWritten<DeclRefExpr>(rhs, out var declRefExpr, removeParens: true) && (declRefExpr.Decl is EnumConstantDecl):
                 {
                     outputBuilder.Write("(int)");
                     ParenthesizeStmt(binaryOperator.RHS);
                     break;
                 }
-                // Already the correct type or implicitly castable
+                // Already the correct CXType or implicitly castable
                 case { Type.Kind: CXType_Int or CXType_UShort or CXType_Short or CXType_Char_U or CXType_Char_S or CXType_UChar or CXType_SChar }:
                 case { Type.Kind: CXType_Long } when _config is { GenerateUnixTypes: false }:
                 case { Type.Kind: CXType_Char16 } when _config is { GenerateDisableRuntimeMarshalling: false }:
@@ -763,8 +765,10 @@ public partial class PInvokeGenerator
         var isCopyOrMoveConstructor = cxxConstructExpr.Constructor is { IsCopyConstructor: true } or { IsMoveConstructor: true };
         var isUnmanagedConstant = false;
 
-        if (IsPrevContextDecl<VarDecl>(out _, out var userData))
+        if (TryMatchPrevDeclContext<VarDecl, VarDeclContextData>(out var ctx))
         {
+            Debug.Assert(ctx.HasValue, "Context<VarDecl, ...> is not properly initialized by VisitVarDecl() .");
+            var userData = ctx.UserData.ValueDesc;
             isUnmanagedConstant = (userData is ValueDesc valueDesc) && (valueDesc.Kind == ValueKind.Unmanaged) && valueDesc.IsConstant && valueDesc.IsCopy;
         }
 
@@ -1199,7 +1203,7 @@ public partial class PInvokeGenerator
                     if (IsAnonymousEnum(enumName))
                     {
                         // Anonymous enum members are emitted as constants on the enum's
-                        // backing class rather than a generated enum type, so qualify the
+                        // backing class rather than a generated managed enum Type, so qualify the
                         // reference with that class instead of the non-existent enum name.
                         enumName = GetClass(enumName);
                     }
@@ -1243,8 +1247,8 @@ public partial class PInvokeGenerator
             var singleDecl = declStmt.SingleDecl;
             Debug.Assert(singleDecl is not null);
 
-            // A type declared inline (e.g. a struct/union used as a variable's type) has no C#
-            // equivalent inside a method body; it is hoisted to the enclosing type scope by
+            // A CXType declared inline (e.g. a struct/union used as a variable's CXType) has no C#
+            // equivalent inside a method body; it is hoisted to the enclosing CXType scope by
             // VisitFunctionDecl, so it must not be emitted here.
             if (singleDecl is not TypeDecl)
             {
@@ -1342,7 +1346,7 @@ public partial class PInvokeGenerator
         {
             var cursorName = GetCursorName(varDecl);
 
-            if (cursorName.StartsWith("ClangSharpMacro_", StringComparison.Ordinal) && _config.WithTransparentStructs.TryGetValue(typeName, out var transparentStruct))
+            if (IsMacroName(cursorName) && _config.WithTransparentStructs.TryGetValue(typeName, out var transparentStruct))
             {
                 if (!IsPrimitiveValue(explicitCastExpr, type) || IsConstant(typeName, varDecl.Init))
                 {
@@ -1502,7 +1506,7 @@ public partial class PInvokeGenerator
             case CX_CK_NullToPointer:
             {
                 outputBuilder.Write("null");
-                break;
+                goto switch_DispatchCastKind_Completed; // workaround before "labeled break and continue" is GA
             }
 
             case CX_CK_PointerToBoolean:
@@ -1516,7 +1520,7 @@ public partial class PInvokeGenerator
                     ParenthesizeStmt(subExpr);
                     outputBuilder.Write(" != null");
                 }
-                break;
+                goto switch_DispatchCastKind_Completed;
             }
 
             case CX_CK_IntegralCast:
@@ -1542,13 +1546,13 @@ public partial class PInvokeGenerator
                     ParenthesizeStmt(subExpr);
                     outputBuilder.Write(" != 0");
                 }
-                break;
+                goto switch_DispatchCastKind_Completed;
             }
 
             case CX_CK_BooleanToSignedIntegral:
             {
                 WriteBooleanAsInteger(outputBuilder, subExpr, implicitCastExpr.Type.Handle.SizeOf);
-                break;
+                goto switch_DispatchCastKind_Completed;
             }
 
             default:
@@ -1557,16 +1561,78 @@ public partial class PInvokeGenerator
                 {
                     ForEnumDecl(implicitCastExpr);
                 }
-                // TODO need to reconsider fixes
-                //else if (implicitCastExpr.CastKind is CX_CK_IntegralCast && implicitCastExpr.SubExprAsWritten.Type.SizeOf > implicitCastExpr.Type.SizeOf)
-                //{
-                //    // unlike C++, C# does not implicitly apply narrowing cast
-                //    EmitParenthesizedExpression(implicitCastExpr, outputBuilder, subExpr.IgnoreParens);
-                //}
                 else
                 {
+                    if (implicitCastExpr.CastKind is CX_CK_IntegralCast)
+                    {
+                        var shouldCastInCSharp = false;
+
+                        {
+                            // get the sign of assignment/init target type
+                            Type? targetIntegralType = null;
+                            if (TryMatchMutableContext<BinaryOperator, object>(out var boCtx, ContextSelector.LastCursor<BinaryOperator>())
+                                && boCtx.Cursor is BinaryOperator { IsAssignmentOp: true } binAssignmentOp)
+                            {
+                                var assignTargetType = binAssignmentOp.LHS.Type;
+                                if (assignTargetType.IsIntegralOrEnumerationType)
+                                {
+                                    targetIntegralType = assignTargetType;
+                                }
+                            }
+                            else if (TryMatchPrevDeclContext<VarDecl, VarDeclContextData>(out var vdCtx) && vdCtx.HasValue
+                                && vdCtx.UserData.IsInDeclStmt
+                                && vdCtx.UserData.TargetType is Type declStmtType)
+                            {
+                                if (declStmtType.IsIntegralOrEnumerationType)
+                                {
+                                    targetIntegralType = declStmtType;
+                                }
+                            }
+                            else if (IsPrevContextDecl<EnumConstantDecl>(out var ecd, out _))
+                            {
+                                targetIntegralType = ecd.Type;
+                            }
+
+                            if (targetIntegralType is not null)
+                            {
+                                try
+                                {
+                                    var isSignIncompatibleNullable = AreIntegralTypesSignIncompatible(targetIntegralType, subExpr.Type);
+                                    var isFitNullable = IsEvaluatedExprFitsIntegralType(targetIntegralType, subExpr);
+                                    var isNarrowing = IsIntegralNarrowingCastStmt(implicitCastExpr);
+
+                                    if (isFitNullable is true)
+                                    {
+                                        shouldCastInCSharp = false;
+                                    }
+                                    else
+                                    {
+                                        if (isSignIncompatibleNullable is bool isSignIncompatible)
+                                        {
+                                            shouldCastInCSharp |= isSignIncompatible;
+                                        }
+                                        shouldCastInCSharp |= isNarrowing;
+                                    }
+                                }
+                                catch (ArgumentException integralTypeNotSupportedEx)
+                                {
+                                    AddDiagnostic(DiagnosticLevel.Warning, integralTypeNotSupportedEx.Message, implicitCastExpr);
+                                    goto switch_DispatchCastKind_Completed;
+                                }
+                            }
+                        }
+
+                        if (shouldCastInCSharp)
+                        {
+                            // in fact some expression(IntLiteral/FloatLiteral) doesn't need to be nested in parens,
+                            // but we still emit parens to make it compilable anyways
+                            EmitParenthesizedExpression(implicitCastExpr, outputBuilder, subExpr.IgnoreParens);
+                            goto switch_DispatchCastKind_Completed;
+                        }
+                    }
+
                     // A constant-array field decayed to a pointer projects to an `[InlineArray]`
-                    // value type, which has no implicit pointer conversion, so take its address to
+                    // value CXType, which has no implicit pointer conversion, so take its address to
                     // bind it to a pointer. A compatible-mode fixed buffer decays on its own, and
                     // array locals (managed arrays) or string literals must not be addressed here.
                     // A subscripted field (`arr[i]`) indexes the inline array in place, so the decay
@@ -1578,9 +1644,10 @@ public partial class PInvokeGenerator
 
                     VisitStmt(subExpr);
                 }
-                break;
+                goto switch_DispatchCastKind_Completed;
             }
         }
+    switch_DispatchCastKind_Completed:
 
         StopCSharpCode();
 
@@ -1592,8 +1659,8 @@ public partial class PInvokeGenerator
             {
                 if (IsIntegralOperatesEnumStmt(binaryOperator))
                 {
-                    // comparing C# enum with integral types requires a cast to integral type
-                    // keep `subExpr` for paren emission 
+                    // comparing C# enum with integral types requires a cast to integral CXType
+                    // keep `subExpr` for paren emission
                 }
                 else
                 {
@@ -1742,7 +1809,7 @@ public partial class PInvokeGenerator
 
             if (IsPrevContextDecl<VarDecl>(out _, out var userData))
             {
-                if (userData is ValueDesc valueDesc)
+                if (userData is VarDeclContextData { ValueDesc: ValueDesc valueDesc })
                 {
                     escapedName = valueDesc.EscapedName;
                     isUnmanagedConstant = (valueDesc.Kind == ValueKind.Unmanaged) && valueDesc.IsConstant;
@@ -1807,7 +1874,7 @@ public partial class PInvokeGenerator
 
             if (IsPrevContextDecl<VarDecl>(out _, out var userData))
             {
-                if (userData is ValueDesc valueDesc)
+                if (userData is VarDeclContextData { ValueDesc: ValueDesc valueDesc })
                 {
                     escapedName = valueDesc.EscapedName;
                     isUnmanagedConstant = (valueDesc.Kind == ValueKind.Unmanaged) && valueDesc.IsConstant;
@@ -2213,72 +2280,7 @@ public partial class PInvokeGenerator
 
     private void VisitIntegerLiteral(IntegerLiteral integerLiteral)
     {
-        var valueString = integerLiteral.ValueString.AsSpan();
-        var valueSuffix = "";
-
-        if (valueString.EndsWith("ui8", StringComparison.OrdinalIgnoreCase))
-        {
-            valueString = valueString[..^3];
-        }
-        else if (valueString.EndsWith("i8", StringComparison.OrdinalIgnoreCase))
-        {
-            valueString = valueString[..^2];
-        }
-        else if (valueString.EndsWith("ui16", StringComparison.OrdinalIgnoreCase))
-        {
-            valueString = valueString[..^4];
-        }
-        else if (valueString.EndsWith("i16", StringComparison.OrdinalIgnoreCase))
-        {
-            valueString = valueString[..^3];
-        }
-        else if (valueString.EndsWith("ui32", StringComparison.OrdinalIgnoreCase))
-        {
-            valueString = valueString[..^4];
-            valueSuffix = "U";
-        }
-        else if (valueString.EndsWith("i32", StringComparison.OrdinalIgnoreCase))
-        {
-            valueString = valueString[..^3];
-        }
-        else if (valueString.EndsWith("ui64", StringComparison.OrdinalIgnoreCase))
-        {
-            valueString = valueString[..^4];
-            valueSuffix = "UL";
-        }
-        else if (valueString.EndsWith("i64", StringComparison.OrdinalIgnoreCase))
-        {
-            valueString = valueString[..^3];
-            valueSuffix = "L";
-        }
-        else if (
-            valueString.EndsWith("ull", StringComparison.OrdinalIgnoreCase) ||
-            valueString.EndsWith("llu", StringComparison.OrdinalIgnoreCase))
-        {
-            valueString = valueString[..^3];
-            valueSuffix = "UL";
-        }
-        else if (valueString.EndsWith("ll", StringComparison.OrdinalIgnoreCase))
-        {
-            valueString = valueString[..^2];
-            valueSuffix = "L";
-        }
-        else if (
-            valueString.EndsWith("ul", StringComparison.OrdinalIgnoreCase) ||
-            valueString.EndsWith("lu", StringComparison.OrdinalIgnoreCase))
-        {
-            valueString = valueString[..^2];
-            valueSuffix = "U";
-        }
-        else if (valueString.EndsWith('u') || valueString.EndsWith('U'))
-        {
-            valueString = valueString[..^1];
-            valueSuffix = "U";
-        }
-        else if (valueString.EndsWith('l') || valueString.EndsWith('L'))
-        {
-            valueString = valueString[..^1];
-        }
+        ExtractIntegerValueString(integerLiteral, out var valueString, out var valueSuffix);
 
         var outputBuilder = StartCSharpCode();
         outputBuilder.WriteNumberLiteral(valueString);
@@ -2423,10 +2425,7 @@ public partial class PInvokeGenerator
 
         if (IsPrevContextDecl<FunctionDecl>(out var functionDecl, out _) && !IsTypeVoid(functionDecl, functionDecl.ReturnType))
         {
-            var currentCtxIsRetStmt = TryMatchMutableContext<ReturnStmt, FunctionDecl>(out var returnStmtCtx);
-            Debug.Assert(currentCtxIsRetStmt);
-
-            returnStmtCtx.UserData = functionDecl;
+            InitializeContextForCurrentCursor<ReturnStmt, FunctionDecl>(out var _, functionDecl);
 
             outputBuilder.Write("return");
             var retValue = returnStmt.RetValue;
@@ -3104,7 +3103,7 @@ public partial class PInvokeGenerator
 
                     if (IsPrevContextDecl<VarDecl>(out _, out var userData))
                     {
-                        if (userData is ValueDesc valueDesc)
+                        if (userData is VarDeclContextData { ValueDesc: ValueDesc valueDesc })
                         {
                             if ((valueDesc.Kind == ValueKind.String) && valueDesc.TypeName.Equals("byte[]", StringComparison.Ordinal))
                             {
@@ -3310,9 +3309,9 @@ public partial class PInvokeGenerator
                         {
                             var cursorName = GetCursorName(varDecl).AsSpan();
 
-                            if (cursorName.StartsWith("ClangSharpMacro_", StringComparison.Ordinal))
+                            if (IsMacroName(cursorName))
                             {
-                                cursorName = cursorName["ClangSharpMacro_".Length..];
+                                cursorName = StripMacroPrefix(cursorName);
                                 parentTypeIsVariableSized |= _config._withTypes.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(cursorName, out var remappedTypeName) && (remappedTypeName.Equals("int", StringComparison.Ordinal) || remappedTypeName.Equals("uint", StringComparison.Ordinal));
                             }
                         }

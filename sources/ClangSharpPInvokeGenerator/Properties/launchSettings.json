@@ -2,14 +2,14 @@
   "profiles": {
     "GenerateClang": {
       "commandName": "Project",
-      "workingDirectory": "$(MSBuildProjectDirectory)/../..",
       "commandLineArgs": "\"@$(MSBuildProjectDirectory)/Properties/GenerateClang.rsp\" --file-directory \"$(LLVMIncludePath)\" --include-directory \"$(LLVMIncludePath)\" --library-path $(LibClangName)",
+      "workingDirectory": "$(MSBuildProjectDirectory)/../..",
       "nativeDebugging": true
     },
     "GenerateClangSharp": {
       "commandName": "Project",
-      "workingDirectory": "$(MSBuildProjectDirectory)/../..",
-      "commandLineArgs": "\"@$(MSBuildProjectDirectory)/Properties/GenerateClangSharp.rsp\" --file-directory \"$(MSBuildProjectDirectory)/..\" --include-directory \"$(LLVMIncludePath)\" --library-path $(LibClangSharpName)"
+      "commandLineArgs": "\"@$(MSBuildProjectDirectory)/Properties/GenerateClangSharp.rsp\" --file-directory \"$(MSBuildProjectDirectory)/..\" --include-directory \"$(LLVMIncludePath)\" --library-path $(LibClangSharpName)",
+      "workingDirectory": "$(MSBuildProjectDirectory)/../.."
     },
     "GenerateLocal": {
       "commandName": "Project",
@@ -28,11 +28,15 @@
     },
     "EncDebugC": {
       "commandName": "Project",
-      "commandLineArgs": "-x c -std c17 -f \"$(MSBuildProjectDirectory)/../../artifacts/input/test.c\" -m A -n N -o \"$(MSBuildProjectDirectory)/../../artifacts/obj/EncGen/test.c.g.cs\" -lg potential-typedef-remappings exclusions visited-files"
+      "commandLineArgs": "-x c -std c17 -f \"$(MSBuildProjectDirectory)/../../artifacts/input/test.c\" -m A -n N -o \"$(IntermediateOutputPath)/EncGen/test.c.g.cs\" -lg potential-typedef-remappings exclusions visited-files"
     },
     "EncDebugCxx": {
       "commandName": "Project",
-      "commandLineArgs": "-x c++ -std c++17 -f \"$(MSBuildProjectDirectory)/../../artifacts/input/test.cpp\" -m A -n N -o \"$(MSBuildProjectDirectory)/../../artifacts/obj/EncGen/test.g.cs\" -lg potential-typedef-remappings exclusions visited-files"
+      "commandLineArgs": "-x c++ -std c++17 -f \"$(MSBuildProjectDirectory)/../../artifacts/input/test.cpp\" -m A -n N -o \"$(IntermediateOutputPath)/EncGen/test.g.cs\" -lg potential-typedef-remappings exclusions visited-files"
+    },
+    "EncDebugMacroCxx": {
+      "commandName": "Project",
+      "commandLineArgs": "-x c++ -std c++17 -f \"$(MSBuildProjectDirectory)/../../artifacts/input/test.cpp\" -m A -n N -o \"$(IntermediateOutputPath)/EncGen/test.g.cs\" -lg potential-typedef-remappings exclusions visited-files -g macro-bindings"
     }
   }
 }

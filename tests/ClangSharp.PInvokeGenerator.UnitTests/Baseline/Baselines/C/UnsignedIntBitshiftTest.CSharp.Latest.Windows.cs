@@ -57,7 +57,7 @@ namespace ClangSharp.Test
         public const int LongMin = unchecked(1 << (int)(-9223372036854775808));
 
         [NativeTypeName("const int")]
-        public const int ULongMax = 1 << -1;
+        public const int ULongMax = unchecked(1 << -1);
 
         [NativeTypeName("const int")]
         public const int Hexadecimal = 1 << 1;

@@ -2,6 +2,8 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 using NUnit.Framework;
 
@@ -27,6 +29,8 @@ public abstract class BaselineTest : PInvokeGeneratorTest
 
     // Feeds [TestFixtureSource]; Unix variants are ignored on Windows hosts (and vice versa), matching the
     // legacy [Platform("win")] / [Platform("unix")] gating exactly.
+    // C++ statment body produces machine unreadable output in XML, making it not a kind of useful output.
+    // Prefer C# in expression related tests instead.
     protected static IEnumerable<TestFixtureData> Variants()
     {
         foreach (var variant in BaselineHarness.AllVariants)
@@ -43,18 +47,55 @@ public abstract class BaselineTest : PInvokeGeneratorTest
         }
     }
 
+    protected static IEnumerable<TestFixtureData> CSharpOnlyVariants()
+        => Variants()
+            .Where(d =>
+                ((BaselineVariant)d.Arguments.Single()!).Mode == PInvokeGeneratorOutputMode.CSharp
+            );
+
     // Mirrors the full ValidateGeneratedCSharpLatestWindowsBindingsAsync surface (minus expectedOutputContents,
     // which now lives in a checked-in baseline) so any migrated area can express its options exactly. The
     // Mode/Config come from the fixture variant; additionalConfigOptions OR-in the area's positional flags.
-    protected Task ValidateAsync(string method, string inputContents, string? discriminator = null, PInvokeGeneratorConfigurationOptions additionalConfigOptions = PInvokeGeneratorConfigurationOptions.None, string[]? excludedNames = null, IReadOnlyDictionary<string, string>? remappedNames = null, IReadOnlyDictionary<string, AccessSpecifier>? withAccessSpecifiers = null, IReadOnlyDictionary<string, IReadOnlyList<string>>? withAttributes = null, IReadOnlyDictionary<string, string>? withCallConvs = null, IReadOnlyDictionary<string, string>? withClasses = null, IReadOnlyDictionary<string, string>? withLibraryPaths = null, IReadOnlyDictionary<string, string>? withNamespaces = null, string[]? withSetLastErrors = null, IReadOnlyDictionary<string, (string, PInvokeGeneratorTransparentStructKind)>? withTransparentStructs = null, IReadOnlyDictionary<string, string>? withTypes = null, IReadOnlyDictionary<string, IReadOnlyList<string>>? withUsings = null, IReadOnlyDictionary<string, string>? withPackings = null, IEnumerable<Diagnostic>? expectedDiagnostics = null, string libraryPath = DefaultLibraryPath, string[]? commandLineArgs = null, string language = "c++", string languageStandard = DefaultCppStandard, IReadOnlyDictionary<string, string>? remappedTypeNames = null, IReadOnlyDictionary<string, string>? remappedFieldNames = null, string? withConditional = null, IReadOnlyDictionary<string, Guid>? withGuids = null, string[]? withoutSetLastErrors = null, IReadOnlyCollection<string>? withoutCallConvs = null, string[]? withConstantFoldedValues = null, string[]? withoutConstantFoldedValues = null, IReadOnlyDictionary<string, IReadOnlyList<string>>? withBases = null)
-        => ValidateCoreAsync(BaselineHarness.CaseName(method, discriminator), inputContents, additionalConfigOptions, excludedNames, remappedNames, withAccessSpecifiers, withAttributes, withCallConvs, withClasses, withLibraryPaths, withNamespaces, withSetLastErrors, withTransparentStructs, withTypes, withUsings, withPackings, expectedDiagnostics, libraryPath, commandLineArgs, language, languageStandard, remappedTypeNames, remappedFieldNames, withConditional, withGuids, withoutSetLastErrors, withoutCallConvs, withConstantFoldedValues, withoutConstantFoldedValues, withBases);
+    [OverloadResolutionPriority(-1)]
+    protected Task ValidateAsync(string method, string inputContents, string? discriminator = null,
+        PInvokeGeneratorConfigurationOptions additionalConfigOptions = PInvokeGeneratorConfigurationOptions.None,
+        string[]? excludedNames = null, IReadOnlyDictionary<string, string>? remappedNames = null,
+        IReadOnlyDictionary<string, AccessSpecifier>? withAccessSpecifiers = null,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? withAttributes = null,
+        IReadOnlyDictionary<string, string>? withCallConvs = null,
+        IReadOnlyDictionary<string, string>? withClasses = null,
+        IReadOnlyDictionary<string, string>? withLibraryPaths = null,
+        IReadOnlyDictionary<string, string>? withNamespaces = null, string[]? withSetLastErrors = null,
+        IReadOnlyDictionary<string, (string, PInvokeGeneratorTransparentStructKind)>? withTransparentStructs = null,
+        IReadOnlyDictionary<string, string>? withTypes = null,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? withUsings = null,
+        IReadOnlyDictionary<string, string>? withPackings = null, IEnumerable<Diagnostic>? expectedDiagnostics = null,
+        string libraryPath = DefaultLibraryPath, string[]? commandLineArgs = null, string language = "c++",
+        string languageStandard = DefaultCppStandard, IReadOnlyDictionary<string, string>? remappedTypeNames = null,
+        IReadOnlyDictionary<string, string>? remappedFieldNames = null, string? withConditional = null,
+        IReadOnlyDictionary<string, Guid>? withGuids = null, string[]? withoutSetLastErrors = null,
+        IReadOnlyCollection<string>? withoutCallConvs = null, string[]? withConstantFoldedValues = null,
+        string[]? withoutConstantFoldedValues = null,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? withBases = null,
+        Action<IReadOnlyList<Diagnostic>>? verifyDiagnostics = null)
+        => ValidateCoreAsync(BaselineHarness.CaseName(method, discriminator), inputContents, additionalConfigOptions,
+            excludedNames, remappedNames, withAccessSpecifiers, withAttributes, withCallConvs, withClasses,
+            withLibraryPaths, withNamespaces, withSetLastErrors, withTransparentStructs, withTypes, withUsings,
+            withPackings, expectedDiagnostics, libraryPath, commandLineArgs, language, languageStandard,
+            remappedTypeNames, remappedFieldNames, withConditional, withGuids, withoutSetLastErrors, withoutCallConvs,
+            withConstantFoldedValues, withoutConstantFoldedValues, withBases, verifyDiagnostics);
 
-    private async Task ValidateCoreAsync(string caseName, string inputContents, PInvokeGeneratorConfigurationOptions additionalConfigOptions, string[]? excludedNames, IReadOnlyDictionary<string, string>? remappedNames, IReadOnlyDictionary<string, AccessSpecifier>? withAccessSpecifiers, IReadOnlyDictionary<string, IReadOnlyList<string>>? withAttributes, IReadOnlyDictionary<string, string>? withCallConvs, IReadOnlyDictionary<string, string>? withClasses, IReadOnlyDictionary<string, string>? withLibraryPaths, IReadOnlyDictionary<string, string>? withNamespaces, string[]? withSetLastErrors, IReadOnlyDictionary<string, (string, PInvokeGeneratorTransparentStructKind)>? withTransparentStructs, IReadOnlyDictionary<string, string>? withTypes, IReadOnlyDictionary<string, IReadOnlyList<string>>? withUsings, IReadOnlyDictionary<string, string>? withPackings, IEnumerable<Diagnostic>? expectedDiagnostics, string libraryPath, string[]? commandLineArgs, string language, string languageStandard, IReadOnlyDictionary<string, string>? remappedTypeNames, IReadOnlyDictionary<string, string>? remappedFieldNames, string? withConditional, IReadOnlyDictionary<string, Guid>? withGuids, string[]? withoutSetLastErrors, IReadOnlyCollection<string>? withoutCallConvs, string[]? withConstantFoldedValues, string[]? withoutConstantFoldedValues, IReadOnlyDictionary<string, IReadOnlyList<string>>? withBases)
+    [OverloadResolutionPriority(1)]
+    protected Task ValidateAsync(string? specifiedMethodName, string inputContents, string? discriminator = null, PInvokeGeneratorConfigurationOptions additionalConfigOptions = PInvokeGeneratorConfigurationOptions.None, string[]? excludedNames = null, IReadOnlyDictionary<string, string>? remappedNames = null, IReadOnlyDictionary<string, AccessSpecifier>? withAccessSpecifiers = null, IReadOnlyDictionary<string, IReadOnlyList<string>>? withAttributes = null, IReadOnlyDictionary<string, string>? withCallConvs = null, IReadOnlyDictionary<string, string>? withClasses = null, IReadOnlyDictionary<string, string>? withLibraryPaths = null, IReadOnlyDictionary<string, string>? withNamespaces = null, string[]? withSetLastErrors = null, IReadOnlyDictionary<string, (string, PInvokeGeneratorTransparentStructKind)>? withTransparentStructs = null, IReadOnlyDictionary<string, string>? withTypes = null, IReadOnlyDictionary<string, IReadOnlyList<string>>? withUsings = null, IReadOnlyDictionary<string, string>? withPackings = null, IEnumerable<Diagnostic>? expectedDiagnostics = null, string libraryPath = DefaultLibraryPath, string[]? commandLineArgs = null, string language = "c++", string languageStandard = DefaultCppStandard, IReadOnlyDictionary<string, string>? remappedTypeNames = null, IReadOnlyDictionary<string, string>? remappedFieldNames = null, string? withConditional = null, IReadOnlyDictionary<string, Guid>? withGuids = null, string[]? withoutSetLastErrors = null, IReadOnlyCollection<string>? withoutCallConvs = null, string[]? withConstantFoldedValues = null, string[]? withoutConstantFoldedValues = null, IReadOnlyDictionary<string, IReadOnlyList<string>>? withBases = null, [CallerMemberName] string compilerFeedMethodName = null!, Action<IReadOnlyList<Diagnostic>>? verifyDiagnostics = null)
+        => ValidateCoreAsync(BaselineHarness.CaseName(specifiedMethodName ?? compilerFeedMethodName, discriminator), inputContents, additionalConfigOptions, excludedNames, remappedNames, withAccessSpecifiers, withAttributes, withCallConvs, withClasses, withLibraryPaths, withNamespaces, withSetLastErrors, withTransparentStructs, withTypes, withUsings, withPackings, expectedDiagnostics, libraryPath, commandLineArgs, language, languageStandard, remappedTypeNames, remappedFieldNames, withConditional, withGuids, withoutSetLastErrors, withoutCallConvs, withConstantFoldedValues, withoutConstantFoldedValues, withBases, verifyDiagnostics);
+
+    private async Task ValidateCoreAsync(string caseName, string inputContents, PInvokeGeneratorConfigurationOptions additionalConfigOptions, string[]? excludedNames, IReadOnlyDictionary<string, string>? remappedNames, IReadOnlyDictionary<string, AccessSpecifier>? withAccessSpecifiers, IReadOnlyDictionary<string, IReadOnlyList<string>>? withAttributes, IReadOnlyDictionary<string, string>? withCallConvs, IReadOnlyDictionary<string, string>? withClasses, IReadOnlyDictionary<string, string>? withLibraryPaths, IReadOnlyDictionary<string, string>? withNamespaces, string[]? withSetLastErrors, IReadOnlyDictionary<string, (string, PInvokeGeneratorTransparentStructKind)>? withTransparentStructs, IReadOnlyDictionary<string, string>? withTypes, IReadOnlyDictionary<string, IReadOnlyList<string>>? withUsings, IReadOnlyDictionary<string, string>? withPackings, IEnumerable<Diagnostic>? expectedDiagnostics, string libraryPath, string[]? commandLineArgs, string language, string languageStandard, IReadOnlyDictionary<string, string>? remappedTypeNames, IReadOnlyDictionary<string, string>? remappedFieldNames, string? withConditional, IReadOnlyDictionary<string, Guid>? withGuids, string[]? withoutSetLastErrors, IReadOnlyCollection<string>? withoutCallConvs, string[]? withConstantFoldedValues, string[]? withoutConstantFoldedValues, IReadOnlyDictionary<string, IReadOnlyList<string>>? withBases, Action<IReadOnlyList<Diagnostic>>? verifyDiagnostics)
     {
         var effectiveCommandLineArgs = BaselineHarness.WithUnixTarget(commandLineArgs, DefaultCppClangCommandLineArgs, _variant.Os);
         await Assert.MultipleAsync(async () => {
-            var actual = await GenerateBindingsAsync(inputContents, _variant.Mode, _variant.ConfigOptions | additionalConfigOptions, excludedNames, remappedNames, withAccessSpecifiers, withAttributes, withCallConvs, withClasses, withLibraryPaths, withNamespaces, withSetLastErrors, withTransparentStructs, withTypes, withUsings, withPackings, expectedDiagnostics, libraryPath, effectiveCommandLineArgs, language, languageStandard, remappedTypeNames, remappedFieldNames, withConditional: withConditional, withGuids: withGuids, withoutSetLastErrors: withoutSetLastErrors, withoutCallConvs: withoutCallConvs, withConstantFoldedValues: withConstantFoldedValues, withoutConstantFoldedValues: withoutConstantFoldedValues, withBases: withBases).ConfigureAwait(false);
+            var actual = await GenerateBindingsAsync(inputContents, _variant.Mode, _variant.ConfigOptions | additionalConfigOptions, excludedNames, remappedNames, withAccessSpecifiers, withAttributes, withCallConvs, withClasses, withLibraryPaths, withNamespaces, withSetLastErrors, withTransparentStructs, withTypes, withUsings, withPackings, expectedDiagnostics, libraryPath, effectiveCommandLineArgs, language, languageStandard, remappedTypeNames, remappedFieldNames, withConditional: withConditional, withGuids: withGuids, withoutSetLastErrors: withoutSetLastErrors, withoutCallConvs: withoutCallConvs, withConstantFoldedValues: withConstantFoldedValues, withoutConstantFoldedValues: withoutConstantFoldedValues, withBases: withBases, verifyDiagnostics: verifyDiagnostics).ConfigureAwait(false);
             await BaselineAssertions.AssertOrUpdateAsync(Area, caseName, _variant, actual).ConfigureAwait(false);
+            // consider to add Roslyn for verifying generated code is compilable
         }).ConfigureAwait(false);
     }
 }

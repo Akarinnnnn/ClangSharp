@@ -20,14 +20,17 @@ internal static class BaselineAssertions
             var path = BaselineHarness.MostSpecificPath(area, caseName, variant);
             _ = Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             await File.WriteAllTextAsync(path, actual).ConfigureAwait(false);
-            Assert.Inconclusive($"Updated baseline: {area}/{caseName}({variant})");
-            return;
+            throw new AssertionException($"Updated baseline: {area}/{caseName}({variant})");
         }
+        else
+        {
+            var resolved = BaselineHarness.ResolveBaselinePath(area, caseName, variant);
+            Assert.That(resolved, Is.Not.Null, $"No baseline found for case '{caseName}' variant '{variant}'. Run `dotnet test -e UPDATE_BASELINES=1 --filter <Desired Filter Expression>` to generate them for both variants.");
 
-        var resolved = BaselineHarness.ResolveBaselinePath(area, caseName, variant);
-        Assert.That(resolved, Is.Not.Null, $"No baseline found for case '{caseName}' variant '{variant}'. Run with UPDATE_BASELINES=1 (Windows variants) or seed from the legacy tests (Unix variants).");
-
-        var expected = await File.ReadAllTextAsync(resolved!).ConfigureAwait(false);
-        Assert.That(actual, IsText.EqualToOrDiff(expected));
+            var expected = resolved is not null
+                ? await File.ReadAllTextAsync(resolved).ConfigureAwait(false)
+                : "// NO BASELINE FOUND. Providing placeholder for diffing purposes. ";
+            Assert.That(actual, IsText.EqualToOrDiff(expected));
+        }
     }
 }

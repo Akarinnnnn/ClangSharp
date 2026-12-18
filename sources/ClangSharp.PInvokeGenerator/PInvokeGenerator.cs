@@ -71,6 +71,7 @@ public sealed partial class PInvokeGenerator : IDisposable
     /// </remarks>
     /// </devdoc>
     private readonly LinkedList<(Cursor Cursor, object? UserData)> _context;
+    private readonly LinkedList<(Cursor, string ManagedTypeName)> _uncheckedContext;
     private readonly Dictionary<string, Guid> _uuidsToGenerate;
     private readonly Dictionary<string, string> _uuidNameOverrides;
     private readonly HashSet<string> _generatedUuids;
@@ -182,6 +183,7 @@ public sealed partial class PInvokeGenerator : IDisposable
             _globalBodyEmittedFunctionMangledNames = new HashSet<string>(StringComparer.Ordinal);
             _diagnostics = [];
             _context = new LinkedList<(Cursor, object?)>();
+            _uncheckedContext = new();
             _uuidsToGenerate = new Dictionary<string, Guid>(StringComparer.Ordinal);
             _uuidNameOverrides = new Dictionary<string, string>(StringComparer.Ordinal);
             _generatedUuids = new HashSet<string>(StringComparer.Ordinal);
@@ -242,35 +244,11 @@ public sealed partial class PInvokeGenerator : IDisposable
 
     public PInvokeGeneratorConfiguration Config => _config;
 
-    public (Cursor Cursor, object? UserData) CurrentContext
-    {
-        get
-        {
-            var currentContext = _context.Last;
-            Debug.Assert(currentContext is not null);
-            return currentContext.Value;
-        }
-    }
-
     public IReadOnlyList<Diagnostic> Diagnostics => _diagnostics;
 
     public string FilePath => _filePath;
 
     public CXIndex IndexHandle => _index;
-
-    public (Cursor Cursor, object? UserData) PreviousContext
-    {
-        get
-        {
-            var previousContext = _context.Last;
-            Debug.Assert(previousContext is not null);
-
-            previousContext = previousContext.Previous;
-            Debug.Assert(previousContext is not null);
-
-            return previousContext.Value;
-        }
-    }
 
     public void Dispose()
     {
@@ -2463,21 +2441,25 @@ public sealed partial class PInvokeGenerator : IDisposable
     {
         Debug.Assert(_outputBuilder is not null);
 
-        if (!_outputBuilder.IsUncheckedContext && IsUnchecked(targetTypeName, stmt))
+        // evaluate ahead for whether applying `uncheck(...)` statement
+        if (!_outputBuilder.IsUncheckedContext && IsStmtUnchecked(targetTypeName, stmt) is true)
         {
             _outputBuilder.BeginUnchecked();
+            using UncheckedStmtContextScope uncheckedStmtScope = new(stmt, targetTypeName, this);
 
             var needsCast = false;
 
-            if (stmt.DeclContext is EnumDecl)
+            if (stmt.DeclContext is EnumDecl enumDecl)
             {
-                if (IsStmtAsWritten<IntegerLiteral>(stmt, out _, removeParens: true))
+                _ = GetRemappedName(enumDecl.Name, enumDecl, false, out var wasEnumDeclRemapped, true);
+                if (wasEnumDeclRemapped)
                 {
-                    needsCast = true;
-                }
-                else if (stmt is ImplicitCastExpr)
-                {
-                    needsCast = true;
+                    if (IsStmtAsWritten<IntegerLiteral>(stmt, out _, removeParens: true))
+                    {
+                        needsCast = true;
+                    }
+                    // VisitImplicitCastExpr() handled, should not cast here
+                    // else if (stmt is ImplicitCastExpr) { }
                 }
             }
 
@@ -2514,8 +2496,8 @@ public sealed partial class PInvokeGenerator : IDisposable
 
             // Cast to output type if out of range of the corresponding 32-bit integer type
             if (IsPrevContextDecl<VarDecl>(out _, out _) && !IsStmtAsWritten<CastExpr>(stmt, out _, removeParens: true)
-                && ((targetTypeName is "nuint" or "UIntPtr" && stmt.Handle.Evaluate.AsUnsigned > uint.MaxValue)
-                    || (targetTypeName is "nint" or "IntPtr" && stmt.Handle.Evaluate.AsLongLong is < int.MinValue or > int.MaxValue)))
+                && ((targetTypeName is "nuint" or "UIntPtr" && IsIntegerLiteralUnchecked("uint", stmt.Handle.Evaluate) is true)
+                    || (targetTypeName is "nint" or "IntPtr" && IsIntegerLiteralUnchecked("int", stmt.Handle.Evaluate) is true)))
             {
                 needsCast = true;
             }
@@ -2545,8 +2527,11 @@ public sealed partial class PInvokeGenerator : IDisposable
 
             _outputBuilder.EndUnchecked();
         }
-        else if (EnumConstantInitNeedsCast(targetTypeName, stmt))
+        else if (EnumConstantInitNeedsCast(stmt))
         {
+            // do conservative unchecked cast for enum constant initializer.
+            // CX can report unexpected sign that differ from managed
+            _outputBuilder.BeginUnchecked();
             _outputBuilder.BeginInnerValue();
             _outputBuilder.BeginInnerCast();
             _outputBuilder.WriteCastType(targetTypeName);
@@ -2554,11 +2539,51 @@ public sealed partial class PInvokeGenerator : IDisposable
 
             ParenthesizeStmt(stmt);
 
+            _outputBuilder.EndUnchecked();
             _outputBuilder.EndInnerValue();
         }
         else
         {
             VisitStmt(stmt);
+        }
+
+        bool EnumConstantInitNeedsCast(Stmt stmt)
+        {
+            // A C# enum member initializer must be implicitly convertible to the enum's underlying
+            // type. The generator forces most enums to `int`, so an unsigned initializer expression
+            // (e.g. `1U << 22`) is not implicitly convertible and needs an explicit cast to the
+            // underlying type to compile. Out-of-range values are handled by the unchecked path.
+
+            if (stmt.DeclContext is not EnumDecl ed)
+            {
+                return false;
+            }
+
+            // Only cast the top-level initializer, not each nested subexpression, to avoid
+            // recursing back into this path while visiting the parenthesized initializer.
+            if (PreviousContext.Cursor is not EnumConstantDecl ecd)
+            {
+                return false;
+            }
+
+            var managedTypeUnsigned = IsManagedIntegerTypeUnsigned(GetRemappedTypeName(ed, ed, ed.TypeForDecl, out _))
+                ?? IsManagedIntegerTypeUnsigned("int").GetValueOrDefault();
+            var enumUnderlyingCXType = ed.IntegerType.CanonicalType;
+            var isCXUnsigned = IsCXUnsignedIntegralType(enumUnderlyingCXType);
+
+            if (managedTypeUnsigned != isCXUnsigned)
+            {
+                AddDiagnostic(DiagnosticLevel.Warning, $"Target managed enum type '{ed}'" +
+                        $" has incompatible sign to C++ underlying integer type (CXTypeKind: {enumUnderlyingCXType.Kind})." +
+                        $" Generated code may unable to compile.", ecd);
+
+                return true;
+            }
+            else
+            {
+                // transparent type?
+                return false;
+            }
         }
     }
 
@@ -2567,41 +2592,6 @@ public sealed partial class PInvokeGenerator : IDisposable
         var written = (stmt is Expr expr) ? GetExprAsWritten(expr, removeParens: true) : stmt;
         var evaluation = written.Handle.Evaluate;
         return (evaluation.Kind == CXEval_Int) && (evaluation.AsLongLong < 0);
-    }
-
-    private bool EnumConstantInitNeedsCast(string targetTypeName, Stmt stmt)
-    {
-        // A C# enum member initializer must be implicitly convertible to the enum's underlying
-        // type. The generator forces most enums to `int`, so an unsigned initializer expression
-        // (e.g. `1U << 22`) is not implicitly convertible and needs an explicit cast to the
-        // underlying type to compile. Out-of-range values are handled by the unchecked path.
-
-        if (stmt.DeclContext is not EnumDecl)
-        {
-            return false;
-        }
-
-        // Only cast the top-level initializer, not each nested subexpression, to avoid
-        // recursing back into this path while visiting the parenthesized initializer.
-        if (PreviousContext.Cursor is not EnumConstantDecl)
-        {
-            return false;
-        }
-
-        var expr = stmt as Expr;
-
-        if (expr is ImplicitCastExpr implicitCastExpr)
-        {
-            expr = implicitCastExpr.SubExprAsWritten;
-        }
-
-        if (expr is null)
-        {
-            return false;
-        }
-
-        var sourceTypeName = GetRemappedTypeName(expr, context: null, expr.Type, out _);
-        return IsUnsigned(sourceTypeName) && !IsUnsigned(targetTypeName);
     }
 
     /// <devdoc>
@@ -3002,11 +2992,9 @@ public sealed partial class PInvokeGenerator : IDisposable
         return optOuts.Contains(name) || MatchesAnyGlob(GetGlobPatterns(optOuts), name);
     }
 
-    private static ReadOnlySpan<char> StripMacroPrefix(string name)
-    {
-        var span = name.AsSpan();
-        return span.StartsWith("ClangSharpMacro_", StringComparison.Ordinal) ? span["ClangSharpMacro_".Length..] : span;
-    }
+    private static ReadOnlySpan<char> StripMacroPrefix(string name) => StripMacroPrefix(name.AsSpan());
+
+    private static ReadOnlySpan<char> StripMacroPrefix(ReadOnlySpan<char> span) => IsMacroName(span) ? span[ClangSharpMacroNamePrefix.Length..] : span;
 
     // Single-name variant of the glob/'*' catch-all lookup used by callers that key off a plain
     // string name rather than a cursor. Precedence is exact match, then the most-specific glob,

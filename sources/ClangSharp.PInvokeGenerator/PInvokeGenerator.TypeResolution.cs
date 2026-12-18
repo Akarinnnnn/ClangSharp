@@ -67,9 +67,9 @@ public sealed partial class PInvokeGenerator
                     var type = varDecl.Type;
                     var cursorName = GetCursorName(varDecl).AsSpan();
 
-                    if (cursorName.StartsWith("ClangSharpMacro_", StringComparison.Ordinal))
+                    if (IsMacroName(cursorName))
                     {
-                        cursorName = cursorName["ClangSharpMacro_".Length..];
+                        cursorName = StripMacroPrefix(cursorName).ToString();
 
                         if (_config._withTypes.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(cursorName, out targetTypeName))
                         {
@@ -617,7 +617,7 @@ public sealed partial class PInvokeGenerator
                 _ = nameBuilder.Append("delegate");
                 _ = nameBuilder.Append('*');
 
-                var isMacroDefinitionRecord = (cursor is VarDecl varDecl) && GetCursorName(varDecl).StartsWith("ClangSharpMacro_", StringComparison.Ordinal);
+                var isMacroDefinitionRecord = (cursor is VarDecl varDecl) && IsMacroName(GetCursorName(varDecl));
 
                 if (!isMacroDefinitionRecord)
                 {
@@ -1233,6 +1233,148 @@ public sealed partial class PInvokeGenerator
         else
         {
             AddDiagnostic(DiagnosticLevel.Error, $"Unsupported type: '{type.TypeClass}'.", cursor);
+        }
+    }
+
+    private static int? GetSizeofManagedInteger(string typeName)
+    {
+        switch (typeName)
+        {
+            case "byte":
+            case "Byte":
+            {
+                return 1;
+            }
+
+            case "char":
+            case "Char":
+            case "ushort":
+            case "UInt16":
+            {
+                return 2;
+            }
+
+            case "uint":
+            case "UInt32":
+            {
+                return 4;
+            }
+
+            case "ulong":
+            case "UInt64":
+            {
+                return 8;
+            }
+
+            case "sbyte":
+            case "SByte":
+            {
+                return 1;
+            }
+
+            case "short":
+            case "Int16":
+            {
+                return 2;
+            }
+
+            case "int":
+            case "Int32":
+            {
+                return 4;
+            }
+
+            case "long":
+            case "Int64":
+            {
+                return 8;
+            }
+
+            default:
+            {
+                return null;
+            }
+        }
+
+    }
+
+    private static int? GetSizeofManagedFloat(string typeName)
+    {
+
+        return typeName switch {
+            "float" or "Single" => 4,
+            "double" or "Double" => 8,
+            "Half" => 2,
+            _ => null,
+        };
+    }
+
+    private static void ExtractIntegerValueString(IntegerLiteral integerLiteral, out ReadOnlySpan<char> valueString, out string valueSuffix)
+    {
+        valueString = integerLiteral.ValueString.AsSpan();
+        valueSuffix = "";
+        if (valueString.EndsWith("ui8", StringComparison.OrdinalIgnoreCase))
+        {
+            valueString = valueString[..^3];
+        }
+        else if (valueString.EndsWith("i8", StringComparison.OrdinalIgnoreCase))
+        {
+            valueString = valueString[..^2];
+        }
+        else if (valueString.EndsWith("ui16", StringComparison.OrdinalIgnoreCase))
+        {
+            valueString = valueString[..^4];
+        }
+        else if (valueString.EndsWith("i16", StringComparison.OrdinalIgnoreCase))
+        {
+            valueString = valueString[..^3];
+        }
+        else if (valueString.EndsWith("ui32", StringComparison.OrdinalIgnoreCase))
+        {
+            valueString = valueString[..^4];
+            valueSuffix = "U";
+        }
+        else if (valueString.EndsWith("i32", StringComparison.OrdinalIgnoreCase))
+        {
+            valueString = valueString[..^3];
+        }
+        else if (valueString.EndsWith("ui64", StringComparison.OrdinalIgnoreCase))
+        {
+            valueString = valueString[..^4];
+            valueSuffix = "UL";
+        }
+        else if (valueString.EndsWith("i64", StringComparison.OrdinalIgnoreCase))
+        {
+            valueString = valueString[..^3];
+            valueSuffix = "L";
+        }
+        else if (
+            valueString.EndsWith("ull", StringComparison.OrdinalIgnoreCase) ||
+            valueString.EndsWith("llu", StringComparison.OrdinalIgnoreCase))
+        {
+            valueString = valueString[..^3];
+            valueSuffix = "UL";
+        }
+        else if (valueString.EndsWith("ll", StringComparison.OrdinalIgnoreCase))
+        {
+            valueString = valueString[..^2];
+            valueSuffix = "L";
+        }
+        else if (
+            valueString.EndsWith("ul", StringComparison.OrdinalIgnoreCase) ||
+            valueString.EndsWith("lu", StringComparison.OrdinalIgnoreCase))
+        {
+            valueString = valueString[..^2];
+            valueSuffix = "U";
+        }
+        else if (valueString.EndsWith('u') || valueString.EndsWith('U'))
+        {
+            valueString = valueString[..^1];
+            valueSuffix = "U";
+        }
+        else if (valueString.EndsWith('l') || valueString.EndsWith('L'))
+        {
+            valueString = valueString[..^1];
         }
     }
 }

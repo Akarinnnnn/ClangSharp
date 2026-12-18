@@ -9,7 +9,7 @@ namespace ClangSharp.UnitTests.Baseline;
 [TestFixtureSource(nameof(Variants))]
 public sealed class EnumDeclarationTest : BaselineTest
 {
-    private static readonly string[] ExcludeTestExcludedNames = ["MyEnum"];
+    private static readonly string[] s_excludeTestExcludedNames = ["MyEnum"];
 
     public EnumDeclarationTest(BaselineVariant variant) : base(variant)
     {
@@ -45,7 +45,7 @@ public sealed class EnumDeclarationTest : BaselineTest
     MyEnum_Value1,
     MyEnum_Value2,
 };
-", excludedNames: ExcludeTestExcludedNames);
+", excludedNames: s_excludeTestExcludedNames);
 
     [TestCase("short", "short")]
     public Task ExplicitTypedTest(string nativeType, string expectedManagedType)
@@ -271,7 +271,13 @@ enum MyEnum2 : int
         var withTypes = new Dictionary<string, string> {
             ["MyEnum"] = "uint"
         };
-        return ValidateAsync(nameof(WithTypeAndImplicitConversionTest), inputContents, withTypes: withTypes);
+        return ValidateAsync(nameof(WithTypeAndImplicitConversionTest), inputContents, withTypes: withTypes, verifyDiagnostics: static (d) =>
+            {
+                Assert.That(d, Has.All.Matches(Is.Not.Null.And
+                    .Property(nameof(Diagnostic.Level)).EqualTo(DiagnosticLevel.Warning).And
+                    .Property(nameof(Diagnostic.Message)).Contains("has incompatible sign to C++ underlying integer type (CXTypeKind: ")));
+                Assert.That(d, Has.Count.EqualTo(1));
+            });
     }
 
     [Test]

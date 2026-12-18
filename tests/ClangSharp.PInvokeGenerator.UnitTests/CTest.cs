@@ -274,7 +274,7 @@ const int Hexadecimal = 1 << 0x01;
         // Non-ideal cases:
         // UByte
         // IntMin
-        // ULongMax
+        // ULongMax, probably cause error in later C standards
         // Hexadecimal
         return ValidateGeneratedCSharpLatestWindowsBaselineAsync(inputContents, commandLineArgs: DefaultCClangCommandLineArgs, language: "c", languageStandard: DefaultCStandard);
     }

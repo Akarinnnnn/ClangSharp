@@ -5,9 +5,6 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 
-using SelectorFunc = System.Func<System.Collections.Generic.LinkedListNode<(ClangSharp.Cursor Cursor, object? UserData)>,
-    System.Collections.Generic.LinkedListNode<(ClangSharp.Cursor Cursor, object? UserData)>?>;
-
 namespace ClangSharp;
 
 public partial class PInvokeGenerator
@@ -37,9 +34,7 @@ public partial class PInvokeGenerator
 
                 _node = null!;
             }
-
         }
-
 
         [SuppressMessage("Style", "IDE0251:将成员设为“readonly”", Justification = "Mutate operation to _context")]
         private void PopContext()
@@ -47,12 +42,90 @@ public partial class PInvokeGenerator
             var ctxLinkedList = _parent._context;
 
             var lastContextNode = ctxLinkedList.Last;
-            var scopeMatch = lastContextNode == _node;
+            var scopeMatch = ReferenceEquals(lastContextNode, _node);
             Debug.Assert(scopeMatch, "Improperly paired Push & Pop calls to _context");
 
             if (scopeMatch)
             {
                 ctxLinkedList.RemoveLast();
+            }
+        }
+    }
+
+    private ref struct UncheckedStmtContextScope
+    {
+        private readonly PInvokeGenerator _parent;
+        private LinkedListNode<(Cursor, string ManagedTypeName)> _node;
+
+        public UncheckedStmtContextScope(Cursor cursor, string managedTypeName, PInvokeGenerator parent)
+        {
+            _parent = parent;
+
+            var ctxLinkedList = _parent._uncheckedContext;
+
+            _node = ctxLinkedList.AddLast((cursor, managedTypeName));
+        }
+
+        public void Dispose()
+        {
+            if (_node is not null)
+            {
+                PopContext();
+
+                _node = null!;
+            }
+        }
+
+        [SuppressMessage("Style", "IDE0251:将成员设为“readonly”", Justification = "Mutate operation to _uncheckedContext")]
+        private void PopContext()
+        {
+            var ctxLinkedList = _parent._uncheckedContext;
+
+            var lastContextNode = ctxLinkedList.Last;
+            var scopeMatch = ReferenceEquals(lastContextNode, _node);
+            Debug.Assert(scopeMatch, "Improperly paired Push & Pop calls to _uncheckedContext");
+
+            if (scopeMatch)
+            {
+                ctxLinkedList.RemoveLast();
+            }
+        }
+
+        internal ref struct Enumerator(LinkedList<(Cursor, string ManagedTypeName)> list)
+        {
+            private LinkedListNode<(Cursor Cursor, string ManagedTypeName)>? _node = list.Last;
+            private bool _hasStarted;
+
+            public Enumerator GetEnumerator() => this;
+
+            public readonly (Cursor Cursor, string ManagedTypeName)? LastOrDefault() => _node?.Value;
+
+            public bool MoveNext()
+            {
+                if (!_hasStarted)
+                {
+                    _hasStarted = true;
+                    return true;
+                }
+
+                if (_node is not null)
+                {
+                    _node = _node.Previous;
+                    return true;
+                }
+                else
+                {
+                    return false;
+                }
+            }
+
+            public (Cursor Cursor, string ManagedTypeName) Current
+            {
+                get
+                {
+                    Debug.Assert(_node is not null);
+                    return _node.Value;
+                }
             }
         }
     }
@@ -107,7 +180,7 @@ public partial class PInvokeGenerator
         /// </devdoc>
         internal readonly bool TryMatchPreviousContexts<TNewCursor, TNewUserData>(
             [MaybeNullWhen(false)] out Context<TNewCursor, TNewUserData> ctx,
-            SelectorFunc? selectContext = null)
+            ContextNodeSelectorFunc? selectContext = null)
             where TNewCursor : Cursor where TNewUserData : notnull
         {
             Debug.Assert(IsValid);
@@ -133,10 +206,11 @@ public partial class PInvokeGenerator
                 return typeof(TUserData) == typeof(object)
                     || user == null // do not remove this line
                     || user is TUserData;
-                // due to `TUserData` can be a class
-                // plus `user is TUserData?` is equivalent to `user is TUserData` until C# 14 with no diagnostics
-                // because the spec does not require `TUserData?` considered as a nullable reference type 
-                // such rules result in `null is TUserData?` surprisingly evaluate to `false` when `TUserData` is a class
+                // due to `TData` can be a class
+                // plus `user is TData?` is equivalent to `user is TData` until C# 14 with no diagnostics
+                // because the spec does not consider the `TData?` as a nullable reference type in case of `where T : notnull`,
+                // instead it's just a type parameter
+                // such rules result in `null is TData?` surprisingly evaluate to `false` when `TData` is a class
             }
             else
             {
@@ -147,10 +221,19 @@ public partial class PInvokeGenerator
 
         internal static bool MatchOnceFrom(LinkedListNode<(Cursor Cursor, object? UserData)> contextNode,
             [MaybeNullWhen(false)] out Context<TCursor, TUserData> ctx,
-            SelectorFunc? selectContext = null)
+            ContextNodeSelectorFunc? selectContext = null)
         {
             Debug.Assert(contextNode is not null);
-            contextNode = selectContext?.Invoke(contextNode) ?? contextNode;
+            if (selectContext is not null)
+            {
+                contextNode = selectContext(contextNode)!;
+                if (contextNode is null) // selector reported nothing match since the first node
+                {
+                    // no further match should occur, return no match here
+                    ctx = default;
+                    return false;
+                }
+            }
 
             var mappedCursor = contextNode.ValueRef.Cursor;
             ref var user = ref contextNode.ValueRef.UserData;
@@ -167,7 +250,7 @@ public partial class PInvokeGenerator
 
         internal static bool MatchAllContextsFrom(LinkedListNode<(Cursor Cursor, object? UserData)> contextNode,
             [MaybeNullWhen(false)] out Context<TCursor, TUserData> ctx,
-            SelectorFunc? selectContext = null)
+            ContextNodeSelectorFunc? selectContext = null)
         {
             LinkedListNode<(Cursor Cursor, object? UserData)>? circularCheckPrevNode = null;
             var selectedNode = selectContext?.Invoke(contextNode) ?? contextNode;
@@ -189,6 +272,7 @@ public partial class PInvokeGenerator
                     return true;
                 }
 
+                // continue matching from prev node, we are matching all nodes until the TU
                 circularCheckPrevNode = selectedNode;
                 selectedNode = selectContext?.Invoke(selectedNode);
             }

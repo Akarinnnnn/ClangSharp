@@ -36,7 +36,7 @@ public partial class PInvokeGenerator
         }
 
         // Synthetic macro-definition records are handled separately and never represent a real export.
-        if (nativeName.StartsWith("ClangSharpMacro_", StringComparison.Ordinal))
+        if (IsVarDeclLikeMacro(varDecl))
         {
             return false;
         }

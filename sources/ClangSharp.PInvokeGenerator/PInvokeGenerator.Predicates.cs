@@ -7,11 +7,13 @@ using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Reflection.Metadata;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using ClangSharp.Abstractions;
+using ClangSharp.Contexts;
 using ClangSharp.CSharp;
 using ClangSharp.Interop;
 using ClangSharp.XML;
@@ -32,6 +34,8 @@ namespace ClangSharp;
 
 public sealed partial class PInvokeGenerator
 {
+    private const string ClangSharpMacroNamePrefix = "ClangSharpMacro_";
+
     private static bool IsEnumOperator(FunctionDecl functionDecl, string name)
     {
         if (name.StartsWith("operator", StringComparison.Ordinal) && ((functionDecl.Parameters.Count == 1) || (functionDecl.Parameters.Count == 2)))
@@ -73,6 +77,8 @@ public sealed partial class PInvokeGenerator
         return false;
     }
 
+    private static bool IsVarDeclLikeMacro(VarDecl vd) => IsMacroName(vd.Name);
+    private static bool IsMacroName(ReadOnlySpan<char> name) => name.StartsWith(ClangSharpMacroNamePrefix, StringComparison.Ordinal);
     private bool IsExcluded(Cursor cursor) => IsExcluded(cursor, out _);
 
     private bool IsExcluded(Cursor cursor, out bool isExcludedByConflictingDefinition)
@@ -87,7 +93,7 @@ public sealed partial class PInvokeGenerator
 
         bool IsAlwaysIncluded(Cursor cursor)
         {
-            return (cursor is TranslationUnitDecl) || (cursor is LinkageSpecDecl) || (cursor is NamespaceDecl) || ((cursor is VarDecl varDecl) && varDecl.Name.StartsWith("ClangSharpMacro_", StringComparison.Ordinal));
+            return (cursor is TranslationUnitDecl) || (cursor is LinkageSpecDecl) || (cursor is NamespaceDecl) || ((cursor is VarDecl varDecl) && IsVarDeclLikeMacro(varDecl));
         }
 
         bool IsExcludedByConfig(Cursor cursor)
@@ -111,7 +117,7 @@ public sealed partial class PInvokeGenerator
             if (_outputBuilder != null)
             {
                 // We don't want to exclude by file if we already have an active output builder as we
-                // are likely processing members of an already included type but those members may
+                // are likely processing members of an already included CXType but those members may
                 // indirectly exist or be defined in a non-traversed file.
                 return false;
             }
@@ -156,10 +162,10 @@ public sealed partial class PInvokeGenerator
             if (cursor is NamedDecl namedDecl)
             {
                 // An out-of-line definition of a class-template member (e.g. `template<...> C<...>::C() {}`)
-                // is a CXXMethodDecl whose `this` type is dependent, so it has no resolvable parent record.
+                // is a CXXMethodDecl whose `this` CXType is dependent, so it has no resolvable parent record.
                 // It isn't a `TemplateDecl` and so slips past IsExcludedByConfig, but it can't be represented
                 // as a P/Invoke and the naming machinery below can't qualify it (the parent record, function
-                // type, and vtable index all come back null/invalid). Exclude it up front.
+                // CXType, and vtable index all come back null/invalid). Exclude it up front.
                 if ((namedDecl is CXXMethodDecl earlyMethodDecl) && (earlyMethodDecl.Parent is null))
                 {
                     if (_config.LogExclusions)
@@ -208,14 +214,14 @@ public sealed partial class PInvokeGenerator
                 return false;
             }
 
-            if (qualifiedName.Contains("ClangSharpMacro_", StringComparison.Ordinal))
+            if (qualifiedName.Contains(ClangSharpMacroNamePrefix, StringComparison.Ordinal))
             {
-                qualifiedName = qualifiedName.Replace("ClangSharpMacro_", "", StringComparison.Ordinal);
+                qualifiedName = qualifiedName.Replace(ClangSharpMacroNamePrefix, "", StringComparison.Ordinal);
             }
 
-            if (name.Contains("ClangSharpMacro_", StringComparison.Ordinal))
+            if (name.Contains(ClangSharpMacroNamePrefix, StringComparison.Ordinal))
             {
-                name = name.Replace("ClangSharpMacro_", "", StringComparison.Ordinal);
+                name = name.Replace(ClangSharpMacroNamePrefix, "", StringComparison.Ordinal);
             }
 
             if (cursor is RecordDecl recordDecl)
@@ -635,39 +641,189 @@ public sealed partial class PInvokeGenerator
         }
     }
 
-    private static bool IsIntegralNarrowingCastStmt(Expr expr)
+    private static bool IsIntegralNarrowingCastStmt(Stmt stmt)
     {
-        if (expr is not CastExpr cast || cast.CastKind != CX_CastKind.CX_CK_IntegralCast)
+        if (stmt is not CastExpr { CastKind: CX_CK_IntegralCast } ik)
         {
             return false;
         }
 
-        var exprType = cast.Type;
-        var subExprType = cast.SubExpr.IgnoreParenLValueCasts.Type;
+        var exprType = TryGetUnderlyingIntegralType(ik.Type);
+        var subExprType = TryGetUnderlyingIntegralType(ik.SubExpr.Type);
 
-        // checks for both expr are integer
-        if (exprType.IsIntegerType != subExprType.IsIntegerType != false)
-        {
-            return false;
-        }
-
-        return exprType.SizeOf < subExprType.SizeOf;
+        return exprType is not null && subExprType is not null // both backed by integral types
+            && exprType.SizeOf < subExprType.SizeOf;
     }
 
-    private static bool IsBinaryOpsIntegralSignMixed(BinaryOperator binaryOperator)
+    private static bool IsBinaryOpsIntegralSignsIncompatible(BinaryOperator binaryOperator)
     {
         var lhs = binaryOperator.LHS.IgnoreImplicitAsWritten;
         var rhs = binaryOperator.RHS.IgnoreImplicitAsWritten;
 
         var lCanonicalType = lhs.Type.CanonicalType;
         var rCanonicalType = rhs.Type.CanonicalType;
-        return AreCanonicalTypeSignsDifferent(lCanonicalType, rCanonicalType);
+        return AreIntegralTypesSignIncompatible(lCanonicalType, rCanonicalType) ?? false;
     }
 
-    private static bool AreCanonicalTypeSignsDifferent(Type lCanonicalType, Type rCanonicalType)
+    /// <summary>
+    ///
+    /// </summary>
+    /// <param name="lCanonicalType"></param>
+    /// <param name="rCanonicalType"></param>
+    /// <returns><see langword="null"/> if any of the types is not integral.</returns>
+    private static bool? AreIntegralTypesSignIncompatible(Type lCanonicalType, Type rCanonicalType)
     {
-        return lCanonicalType.IsIntegralOrEnumerationType && rCanonicalType.IsIntegralOrEnumerationType
-            && (IsCXUnsignedIntegralType(lCanonicalType) != IsCXUnsignedIntegralType(rCanonicalType));
+        var lUnderlyingType = TryGetUnderlyingIntegralType(lCanonicalType); // TODO: this should be the managed underlying CXType
+        var rUnderlyingType = TryGetUnderlyingIntegralType(rCanonicalType);
+
+        if (lUnderlyingType is not null && rUnderlyingType is not null)
+        {
+            var targetTypeIsUnsigned = IsCXUnsignedIntegralType(lUnderlyingType);
+
+            return targetTypeIsUnsigned != IsCXUnsignedIntegralType(rUnderlyingType);
+        }
+
+        return null;
+    }
+
+    /// <devdoc>
+    ///
+    /// <param name="type"></param>
+    /// <param name="expr"></param>
+    /// <returns><see langword="null"/> if <paramref name="type"> is not integral.</returns>
+    /// <exception cref="ArgumentException">Unsupported integral CXType that should create an warning with that message.</exception>
+    /// </devdoc>
+    private static bool? IsEvaluatedExprFitsIntegralType(Type type, Expr expr)
+    {
+        var underlyingType = TryGetUnderlyingIntegralType(type); // TODO: this should be the managed underlying CXType
+
+        if (underlyingType is null)
+        {
+            return null;
+        }
+
+        if (expr is IntegerLiteral integerLiteral)
+        {
+            ExtractIntegerValueString(integerLiteral, out var _, out var suffix);
+            if (!string.IsNullOrEmpty(suffix))
+            {
+                // literal with suffix has specified a managed type,
+                // which is not foldable in C#
+                return null;
+            }
+        }
+
+        var targetTypeIsUnsigned = IsCXUnsignedIntegralType(underlyingType);
+        var underlyingSizeOf = underlyingType.SizeOf;
+
+        if (expr.IgnoreParens.Handle.Evaluate is CXEvalResult { Kind: CXEval_Int } intEvalResult)
+        {
+            var evalResultIsUnsigned = intEvalResult.IsUnsignedInt;
+            var evaluatedUnsignedInt64 = intEvalResult.AsUnsigned;
+            var evaluatedSignedInt64 = intEvalResult.AsLongLong;
+
+            // 0 fits any integral CXType
+            if (evaluatedUnsignedInt64 == 0UL)
+            {
+                return true;
+            }
+
+            if (targetTypeIsUnsigned != evalResultIsUnsigned)
+            {
+                // signs mismatch
+                if (targetTypeIsUnsigned && !evalResultIsUnsigned)
+                {
+                    return IsSignedLiteralFitUnsigned(underlyingSizeOf, evaluatedSignedInt64, type);
+                }
+                else if (!targetTypeIsUnsigned && evalResultIsUnsigned)
+                {
+                    return IsUnsignedLiteralFitSigned(underlyingSizeOf, evaluatedUnsignedInt64, type);
+                }
+
+                Debug.Fail($"Should not equal: {nameof(targetTypeIsUnsigned)}: {targetTypeIsUnsigned}; {nameof(evalResultIsUnsigned)}: {evalResultIsUnsigned}");
+                throw new UnreachableException();
+            }
+            else
+            {
+                // signs match, compare width
+                if (targetTypeIsUnsigned)
+                {
+                    Debug.Assert(evalResultIsUnsigned, "Eval result should be unsigned, same as targetType");
+                    return underlyingSizeOf >= SizeOfUnsignedLiteral(evaluatedUnsignedInt64);
+                }
+                else
+                {
+                    Debug.Assert(!evalResultIsUnsigned, "Eval result should be signed, same as targetType");
+                    return underlyingSizeOf >= SizeOfSignedLiteral(evaluatedSignedInt64);
+                }
+            }
+        }
+
+        // stmt can't be evaluated to an integral value
+        return false;
+    }
+
+    private static bool IsSignedLiteralFitUnsigned(long unsignedWidthBytes, long evaluatedSignedInt64, Type? informationalCXType = null)
+    {
+        // unsigned v = /* int */1;
+        if (evaluatedSignedInt64 == 0)
+        {
+            return true;
+        }
+        else if (evaluatedSignedInt64 < 0)
+        {
+            // uint v = -1;
+            return false;
+        }
+        else
+        {
+            // all values are positive
+            return unsignedWidthBytes switch {
+                1 => evaluatedSignedInt64 <= byte.MaxValue,// byte v = 1 << 8;
+                2 => evaluatedSignedInt64 <= ushort.MaxValue,// ushort v = 1 << 16;
+                4 => evaluatedSignedInt64 <= uint.MaxValue,// uint v = 1 << 32;
+                8 => true,// positive long is always fits ulong
+                _ => throw new ArgumentException($"Unsupported integral or enumeration type '{informationalCXType}', `sizeof()` is '{unsignedWidthBytes}'. " +
+                                                    $"Generation may incomplete."),
+            };
+        }
+    }
+
+    private static bool IsUnsignedLiteralFitSigned(long signedWidthBytes, ulong evaluatedUnsignedInt64, Type? informationalCXType = null)
+    {
+        if (evaluatedUnsignedInt64 == 0)
+        {
+            return true;
+        }
+
+        return signedWidthBytes switch {
+            1 => evaluatedUnsignedInt64 <= (ulong)sbyte.MaxValue,
+            2 => evaluatedUnsignedInt64 <= (ulong)short.MaxValue,
+            4 => evaluatedUnsignedInt64 <= int.MaxValue,
+            8 => evaluatedUnsignedInt64 <= long.MaxValue,
+            _ => throw new ArgumentException($"Unsupported integral or enumeration type '{informationalCXType}', its' `sizeof()` is '{signedWidthBytes}'. " +
+                                            $"Generation may incomplete."),
+        };
+    }
+
+    private static int SizeOfUnsignedLiteral(ulong evaluatedUnsignedInt64)
+    {
+        return evaluatedUnsignedInt64 switch {
+            <= byte.MaxValue => 1,
+            <= ushort.MaxValue => 2,
+            <= uint.MaxValue => 4,
+            <= ulong.MaxValue => 8,
+        };
+    }
+
+    private static int SizeOfSignedLiteral(long evaluatedSignedInt64)
+    {
+        return evaluatedSignedInt64 switch {
+            >= sbyte.MinValue and <= sbyte.MaxValue => 1,
+            >= short.MinValue and <= short.MaxValue => 2,
+            >= int.MinValue and <= int.MaxValue => 4,
+            >= long.MinValue and <= long.MaxValue => 8,
+        };
     }
 
     private static bool IsNullOperand(Expr expr)
@@ -700,7 +856,7 @@ public sealed partial class PInvokeGenerator
     private bool IsFixedSize(Cursor cursor, Type type)
     {
         // We don't want to handle these using IsType because we need to specially
-        // handle cases like TypedefType at each level of the type hierarchy
+        // handle cases like TypedefType at each level of the CXType hierarchy
 
         if (type is ArrayType)
         {
@@ -783,44 +939,6 @@ public sealed partial class PInvokeGenerator
         }
     }
 
-    /// <devdoc>
-    /// <summary>
-    /// Attempt to match previous contexts for a suitable mutable <see cref="Context{,}"/> wrapper.
-    /// </summary>
-    /// <typeparam name="TDecl"></typeparam>
-    /// <typeparam name="TUserData"></typeparam>
-    /// <param name="ctx">Available if returned <see langword="true"/></param>
-    /// <param name="includeLast"></param>
-    /// <returns>Returns <see langword="true"/> when successfully created a wrapper, otherwise <paramref name="ctx"/> contains invalid value.</returns>
-    /// </devdoc>
-    private bool TryMatchPrevDeclContext<TDecl, TUserData>([MaybeNullWhen(false)] out Context<TDecl, TUserData> ctx, bool includeLast = false)
-        where TDecl : Decl where TUserData : notnull
-    {
-        return TryMatchMutableContext(out ctx, previousContext => {
-            if (!includeLast)
-            {
-                previousContext = previousContext.Previous!;
-                if (previousContext is null)
-                {
-                    return null;
-                }
-            }
-
-            while (previousContext.Value.Cursor is not Decl)
-            {
-                var previous = previousContext.Previous;
-                if (previous is null)
-                {
-                    return null;
-                }
-
-                previousContext = previous;
-            }
-
-            return previousContext;
-        });
-    }
-
     private bool IsPrevContextStmt<T>([MaybeNullWhen(false)] out T cursor, out object? userData, bool preserveParen = false, bool preserveImplicitCast = false)
         where T : Stmt
     {
@@ -839,55 +957,6 @@ public sealed partial class PInvokeGenerator
         }
     }
 
-    /// <devdoc>
-    /// <summary>
-    /// Attempt to match previous contexts for a suitable mutable <see cref="Context{TStmt, TUserData}"/> wrapper.
-    /// </summary>
-    /// <typeparam name="TStmt"></typeparam>
-    /// <typeparam name="TUserData"></typeparam>
-    /// <param name="ctx">Available if returned <see langword="true"/></param>
-    /// <param name="preserveParen"></param>
-    /// <param name="preserveImplicitCast"></param>
-    /// <returns>Returns <see langword="true"/> when successfully created a wrapper, otherwise <paramref name="ctx"/> contains invalid value.</returns>
-    /// </devdoc>
-    private bool TryMatchPrevStmtContext<TStmt, TUserData>([MaybeNullWhen(false)] out Context<TStmt, TUserData> ctx, bool preserveParen = false, bool preserveImplicitCast = false)
-        where TStmt : Stmt where TUserData : notnull
-    {
-        return TryMatchMutableContext(out ctx, previousContext => {
-            do
-            {
-                previousContext = previousContext.Previous!;
-            }
-            while (previousContext is not null && (
-                    (!preserveParen && (previousContext.ValueRef.Cursor is ParenExpr))
-                    || (!preserveImplicitCast && (previousContext.ValueRef.Cursor is ImplicitCastExpr))
-                ));
-
-            return previousContext;
-        });
-    }
-
-    /// <devdoc>
-    /// <summary>
-    /// Attempt to match previous contexts for suitable mutable <see cref="Context{,}"/> wrapper.
-    /// </summary>
-    /// <typeparam name="TCursor">Desired cursor type</typeparam>
-    /// <typeparam name="TUserData">Desired user data type</typeparam>
-    /// <param name="ctx">Available if returned <see langword="true"/></param>
-    /// <param name="selectContext">Pass <see langword="null"/> to match only the last context.</param>
-    /// <returns>Returns <see langword="true"/> when successfully created a wrapper, otherwise <paramref name="ctx"/> contains invalid value.</returns>
-    /// </devdoc>
-    private bool TryMatchMutableContext<TCursor, TUserData>(
-        [MaybeNullWhen(false)] out Context<TCursor, TUserData> ctx,
-        Func<LinkedListNode<(Cursor Cursor, object? UserData)>, LinkedListNode<(Cursor Cursor, object? UserData)>?>? selectContext = null)
-        where TCursor : Cursor where TUserData : notnull
-    {
-        var lastCtxNode = _context.Last;
-        Debug.Assert(lastCtxNode is not null);
-
-        return Context<TCursor, TUserData>.MatchOnceFrom(lastCtxNode, out ctx, selectContext);
-    }
-
     private bool IsReadonly(CXXMethodDecl? cxxMethodDecl)
     {
         if (cxxMethodDecl is not null)
@@ -898,7 +967,7 @@ public sealed partial class PInvokeGenerator
     }
 
     // In C, relational and logical operators yield `int`, so the frontend inserts an
-    // `IntegralToBoolean` cast when such an expression is consumed as a `_Bool`. The equivalent
+    // `IntegralToBoolean` integral cast when such an expression is consumed as a `_Bool`. The equivalent
     // C# operators already yield `bool`, so the surrounding `!= 0` coercion would be both
     // redundant and non-compiling and must be omitted.
     private static bool IsCSharpBooleanValuedExpr(Expr expr)
@@ -915,7 +984,7 @@ public sealed partial class PInvokeGenerator
 
     // The inverse of the `IntegralToBoolean` case: a C relational or logical operator (C# `bool`)
     // stored in or returned as an integer needs a `? 1 : 0` coercion. This only applies when the
-    // expression is emitted as a bare `bool`; a wrapping implicit cast (e.g. `BooleanToSignedIntegral`)
+    // expression is emitted as a bare `bool`; a wrapping implicit integral cast (e.g. `BooleanToSignedIntegral`)
     // already performs the conversion, so peel parens but stop at casts to avoid coercing twice.
     private static bool IsBareCSharpBooleanValuedExpr(Expr expr)
     {
@@ -1052,8 +1121,8 @@ public sealed partial class PInvokeGenerator
         }
         else if (type.IsSugared && (type.Desugar != type))
         {
-            // A sugar type class we don't specifically handle (e.g. clang 22's
-            // PredefinedSugarType for `size_t`) still desugars to its underlying type.
+            // A sugar Type class we don't specifically handle (e.g. clang 22's
+            // PredefinedSugarType for `size_t`) still desugars to its underlying Type.
             return IsType(cursor, type.Desugar, out value);
         }
 
@@ -1137,13 +1206,15 @@ public sealed partial class PInvokeGenerator
          => IsTransparentStructHandle(kind)
          || (kind == PInvokeGeneratorTransparentStructKind.TypedefHex);
 
-    private bool IsUnchecked(string targetTypeName, Stmt stmt)
+    private bool? IsStmtUnchecked(string targetTypeName, Stmt stmt)
     {
-        if (IsPrevContextDecl<VarDecl>(out var parentVarDecl, out _))
+        if (TryMatchPrevDeclContext<VarDecl, VarDeclContextData>(out var vdCtx))
         {
+            Debug.Assert(vdCtx.IsValid);
+            var parentVarDecl = vdCtx.Cursor;
             var cursorName = GetCursorName(parentVarDecl);
 
-            if (cursorName.StartsWith("ClangSharpMacro_", StringComparison.Ordinal) && _config.WithTransparentStructs.TryGetValue(targetTypeName, out var transparentStruct))
+            if (cursorName.StartsWith(ClangSharpMacroNamePrefix, StringComparison.Ordinal) && _config.WithTransparentStructs.TryGetValue(targetTypeName, out var transparentStruct))
             {
                 targetTypeName = transparentStruct.Name;
             }
@@ -1151,9 +1222,9 @@ public sealed partial class PInvokeGenerator
         else
         {
             // The platform-dependent narrowing that could overflow on a 32-bit target only happens
-            // when the generator emits the explicit `(nint)`/`(nuint)` cast, which it only does for
+            // when the generator emits the explicit `(nint)`/`(nuint)` integral cast, which it only does for
             // `VarDecl` initializers (see `UncheckStmt`). Outside of that context an expression keeps
-            // its natural C# type and never needs an `unchecked` scope, so evaluate native-sized
+            // its natural C# Type and never needs an `unchecked` scope, so evaluate native-sized
             // integer targets against their widest equivalent.
             targetTypeName = targetTypeName switch {
                 "nint" or "IntPtr" => "long",
@@ -1169,9 +1240,10 @@ public sealed partial class PInvokeGenerator
             case CX_StmtClass_ConditionalOperator:
             {
                 var conditionalOperator = (ConditionalOperator)stmt;
-                return IsUnchecked(targetTypeName, conditionalOperator.LHS)
-                    || IsUnchecked(targetTypeName, conditionalOperator.RHS)
-                    || IsUnchecked(targetTypeName, conditionalOperator.Handle.Evaluate);
+                _ = PropogateUncheckedResult(IsStmtUnchecked(targetTypeName, conditionalOperator.LHS), out var retVal)
+                    || IsUncheckedDecided(IsStmtUnchecked(targetTypeName, conditionalOperator.RHS), out retVal)
+                    || PropogateUncheckedResult(IsIntegerLiteralUnchecked(targetTypeName, conditionalOperator.Handle.Evaluate), out retVal);
+                return retVal;
             }
 
             // case CX_StmtClass_AddrLabelExpr:
@@ -1181,8 +1253,9 @@ public sealed partial class PInvokeGenerator
             case CX_StmtClass_ArraySubscriptExpr:
             {
                 var arraySubscriptExpr = (ArraySubscriptExpr)stmt;
-                return IsUnchecked(targetTypeName, arraySubscriptExpr.LHS)
-                    || IsUnchecked(targetTypeName, arraySubscriptExpr.RHS);
+                _ = PropogateUncheckedResult(IsStmtUnchecked(targetTypeName, arraySubscriptExpr.LHS), out var retVal)
+                    || IsUncheckedDecided(IsStmtUnchecked(targetTypeName, arraySubscriptExpr.RHS), out retVal);
+                return retVal;
             }
 
             // case CX_StmtClass_ArrayTypeTraitExpr:
@@ -1192,10 +1265,7 @@ public sealed partial class PInvokeGenerator
             case CX_StmtClass_BinaryOperator:
             {
                 var binaryOperator = (BinaryOperator)stmt;
-                return IsUnchecked(targetTypeName, binaryOperator.LHS)
-                    || IsUnchecked(targetTypeName, binaryOperator.RHS)
-                    || IsUnchecked(targetTypeName, binaryOperator.Handle.Evaluate)
-                    || IsOverflow(binaryOperator);
+                return IsBinaryOperatorUnchecked(targetTypeName, binaryOperator);
             }
 
             // case CX_StmtClass_CompoundAssignOperator:
@@ -1295,9 +1365,10 @@ public sealed partial class PInvokeGenerator
                 var explicitCastExpr = (ExplicitCastExpr)stmt;
                 var explicitCastExprTypeName = GetRemappedTypeName(explicitCastExpr, context: null, explicitCastExpr.Type, out _);
 
-                return IsUnchecked(targetTypeName, explicitCastExpr.SubExprAsWritten)
-                    || IsUnchecked(targetTypeName, explicitCastExpr.Handle.Evaluate)
-                    || (IsUnsigned(targetTypeName) != IsUnsigned(explicitCastExprTypeName));
+                _ = IsUncheckedDecided(IsStmtUnchecked(targetTypeName, explicitCastExpr.SubExprAsWritten), out var retVal)
+                    || IsUncheckedDecided(IsIntegerLiteralUnchecked(targetTypeName, explicitCastExpr.Handle.Evaluate), out retVal)
+                    || IsUncheckedDecided(IsUnsigned(targetTypeName) != IsUnsigned(explicitCastExprTypeName), out retVal);
+                return retVal;
             }
 
             case CX_StmtClass_CXXConstCastExpr:
@@ -1306,8 +1377,9 @@ public sealed partial class PInvokeGenerator
             {
                 var namedCastExpr = (CXXNamedCastExpr)stmt;
 
-                return IsUnchecked(targetTypeName, namedCastExpr.SubExprAsWritten)
-                    || IsUnchecked(targetTypeName, namedCastExpr.Handle.Evaluate);
+                _ = IsUncheckedDecided(IsStmtUnchecked(targetTypeName, namedCastExpr.SubExprAsWritten), out var retVal)
+                    || IsUncheckedDecided(IsIntegerLiteralUnchecked(targetTypeName, namedCastExpr.Handle.Evaluate), out retVal);
+                return retVal;
             }
 
             // case CX_StmtClass_ObjCBridgedCastExpr:
@@ -1316,8 +1388,7 @@ public sealed partial class PInvokeGenerator
             {
                 var implicitCastExpr = (ImplicitCastExpr)stmt;
 
-                return IsUnchecked(targetTypeName, implicitCastExpr.SubExprAsWritten)
-                    || IsUnchecked(targetTypeName, implicitCastExpr.Handle.Evaluate);
+                return IsStmtUnchecked(targetTypeName, implicitCastExpr.SubExprAsWritten);
             }
 
             case CX_StmtClass_CharacterLiteral:
@@ -1335,7 +1406,7 @@ public sealed partial class PInvokeGenerator
             case CX_StmtClass_DeclRefExpr:
             {
                 var declRefExpr = (DeclRefExpr)stmt;
-                return (declRefExpr.Decl is VarDecl varDecl) && varDecl.HasInit && IsUnchecked(targetTypeName, varDecl.Init);
+                return (declRefExpr.Decl is VarDecl varDecl) && varDecl.HasInit && IsStmtUnchecked(targetTypeName, varDecl.Init) is true;
             }
 
             // case CX_StmtClass_DependentCoawaitExpr:
@@ -1356,7 +1427,7 @@ public sealed partial class PInvokeGenerator
             case CX_StmtClass_ExprWithCleanups:
             {
                 var exprWithCleanups = (ExprWithCleanups)stmt;
-                return IsUnchecked(targetTypeName, exprWithCleanups.SubExpr);
+                return IsStmtUnchecked(targetTypeName, exprWithCleanups.SubExpr);
             }
 
             // case CX_StmtClass_FunctionParmPackExpr:
@@ -1374,7 +1445,11 @@ public sealed partial class PInvokeGenerator
             {
                 var integerLiteral = (IntegerLiteral)stmt;
                 var signedValue = integerLiteral.Value;
-                return IsUnchecked(targetTypeName, signedValue, integerLiteral.IsNegative, isHex: integerLiteral.ValueString.StartsWith("0x", StringComparison.Ordinal));
+                var unsignedValue = integerLiteral.UnsignedValue;
+                return IsIntegerLiteralUnchecked(targetTypeName, signedValue, unsignedValue,
+                    isNegative: integerLiteral.IsNegative,
+                    isCXUnsigned: IsCXUnsignedIntegralType(integerLiteral.Type),
+                    isHex: integerLiteral.ValueString.StartsWith("0x", StringComparison.Ordinal));
             }
 
             case CX_StmtClass_LambdaExpr:
@@ -1426,23 +1501,26 @@ public sealed partial class PInvokeGenerator
             case CX_StmtClass_ParenExpr:
             {
                 var parenExpr = (ParenExpr)stmt;
-                return IsUnchecked(targetTypeName, parenExpr.SubExpr)
-                    || IsUnchecked(targetTypeName, parenExpr.Handle.Evaluate);
+                _ = IsUncheckedDecided(IsStmtUnchecked(targetTypeName, parenExpr.SubExpr), out var retVal)
+                    || IsUncheckedDecided(IsIntegerLiteralUnchecked(targetTypeName, parenExpr.Handle.Evaluate), out retVal);
+                return retVal;
             }
 
             case CX_StmtClass_ParenListExpr:
             {
                 var parenListExpr = (ParenListExpr)stmt;
 
+                bool? retVal = null;
                 foreach (var expr in parenListExpr.Exprs)
                 {
-                    if (IsUnchecked(targetTypeName, expr) || IsUnchecked(targetTypeName, expr.Handle.Evaluate))
+                    if (IsUncheckedDecided(IsStmtUnchecked(targetTypeName, expr), out retVal)
+                        || IsUncheckedDecided(IsIntegerLiteralUnchecked(targetTypeName, expr.Handle.Evaluate), out retVal))
                     {
-                        return true;
+                        return retVal;
                     }
                 }
 
-                return false;
+                return retVal;
             }
 
             // case CX_StmtClass_PredefinedExpr:
@@ -1523,7 +1601,7 @@ public sealed partial class PInvokeGenerator
 
                     default:
                     {
-                        return false;
+                        return null;
                     }
                 }
             }
@@ -1532,14 +1610,14 @@ public sealed partial class PInvokeGenerator
             {
                 var unaryOperator = (UnaryOperator)stmt;
 
-                if (IsUnchecked(targetTypeName, unaryOperator.SubExpr))
+                if (IsStmtUnchecked(targetTypeName, unaryOperator.SubExpr) is true)
                 {
                     return true;
                 }
 
                 var evaluation = unaryOperator.Handle.Evaluate;
 
-                if (IsUnchecked(targetTypeName, evaluation))
+                if (IsIntegerLiteralUnchecked(targetTypeName, evaluation) is true)
                 {
                     return true;
                 }
@@ -1560,7 +1638,7 @@ public sealed partial class PInvokeGenerator
 
                     default:
                     {
-                        return false;
+                        return null;
                     }
                 }
             }
@@ -1570,14 +1648,29 @@ public sealed partial class PInvokeGenerator
             default:
             {
                 AddDiagnostic(DiagnosticLevel.Warning, $"Unsupported statement class: '{stmt.StmtClassName}'. Generated bindings may not be unchecked.", stmt);
-                return false;
+                return null;
             }
         }
 
-        bool IsOverflow(BinaryOperator binaryOperator)
+        bool? IsBinaryOperatorUnchecked(string targetTypeName, BinaryOperator binaryOperator)
         {
             var lhs = binaryOperator.LHS;
             var rhs = binaryOperator.RHS;
+            if (IsStmtUnchecked(targetTypeName, lhs) is true || IsStmtUnchecked(targetTypeName, rhs) is true)
+            {
+                return true;
+            }
+
+            var isUnsigned = IsUnsigned(targetTypeName);
+
+            if (binaryOperator.IsAssignmentOp && rhs.Type.IsIntegralOrEnumerationType)
+            {
+                return isUnsigned != IsCXUnsignedIntegralType(rhs.Type);
+            }
+
+            // Handle pointer arithmetic overflows
+            targetTypeName = GetRemappedTypeName(binaryOperator, context: null, binaryOperator.Type, out _, skipUsing: true);
+            isUnsigned = IsUnsigned(targetTypeName);
 
             long lhsValue, rhsValue;
 
@@ -1595,7 +1688,7 @@ public sealed partial class PInvokeGenerator
                 }
                 else
                 {
-                    return false;
+                    return null;
                 }
             }
 
@@ -1613,12 +1706,9 @@ public sealed partial class PInvokeGenerator
                 }
                 else
                 {
-                    return false;
+                    return null;
                 }
             }
-
-            var targetTypeName = GetRemappedTypeName(binaryOperator, context: null, binaryOperator.Type, out _, skipUsing: true);
-            var isUnsigned = IsUnsigned(targetTypeName);
 
             switch (binaryOperator.Opcode)
             {
@@ -1638,77 +1728,147 @@ public sealed partial class PInvokeGenerator
 
                 default:
                 {
-                    return false;
+                    return null;
                 }
             }
         }
+
+        static bool PropogateUncheckedResult(bool? predResult, out bool? retVal)
+        {
+            retVal = predResult;
+            return predResult is true;
+        }
+
+        static bool IsUncheckedDecided(bool? predResult, out bool? retVal)
+        {
+            retVal = predResult;
+            return predResult is bool;
+        }
     }
 
-    private static bool IsUnchecked(string typeName, CXEvalResult evalResult)
+    private static bool? IsIntegerLiteralUnchecked(string typeName, CXEvalResult evalResult)
     {
         if (evalResult.Kind != CXEval_Int)
         {
-            return false;
+            return null;
         }
 
         var signedValue = evalResult.AsLongLong;
-        return IsUnchecked(typeName, signedValue, signedValue < 0, isHex: false);
+        var unsignedValue = evalResult.AsUnsigned;
+
+        int managedIntegerSize;
+
+        switch (typeName)
+        {
+            case "nuint":
+            case "UIntPtr":
+            case "nint":
+            case "IntPtr":
+            {
+                managedIntegerSize = 4;
+                break;
+            }
+            default:
+            {
+                if (GetSizeofManagedInteger(typeName) is int size)
+                {
+                    managedIntegerSize = size;
+                    break;
+                }
+                else
+                {
+                    return null;
+                }
+            }
+        }
+
+        CutOffLiteralByManagedWidth(ref signedValue, ref unsignedValue, managedIntegerSize);
+
+        return IsIntegerLiteralUnchecked(typeName, signedValue, unsignedValue, signedValue < 0, evalResult.IsUnsignedInt, false);
+
+        static void CutOffLiteralByManagedWidth(ref long signedValue, ref ulong unsignedValue, int managedIntegerSize)
+        {
+            if (managedIntegerSize == 8)
+            {
+                // algo below is not suitable for 64-bit integer types
+                return;
+            }
+
+            var maskBitCount = managedIntegerSize * 8;
+            var overflowMask = ulong.MaxValue << maskBitCount;
+            var signBitMask = 1UL << (maskBitCount - 1);
+            var mask = ~overflowMask;
+
+            unsignedValue &= mask;
+            // signed value cut-off: trim into desired width, then do signed extension to int64
+            // can be improved
+            signedValue = (unsignedValue & signBitMask) != 0UL
+                ? unchecked((long)(unsignedValue | overflowMask))
+                : unchecked((long)unsignedValue);
+        }
     }
 
-    private static bool IsUnchecked(string typeName, long signedValue, bool isNegative, bool isHex)
+    private static bool IsIntegerLiteralUnchecked(string typeName, long signedValue, ulong unsignedValue, bool isNegative, bool isCXUnsigned, bool isHex)
     {
+        int managedIntegerSize;
+        bool managedTypeUnsigned;
+
+        if (signedValue == 0)
+        { return false; }
+
         switch (typeName)
         {
             case "byte":
             case "Byte":
             {
-                var unsignedValue = unchecked((ulong)signedValue);
-                return unsignedValue is < byte.MinValue or > byte.MaxValue;
+                managedTypeUnsigned = true;
+                managedIntegerSize = 1;
+                break;
             }
 
             case "char":
             case "Char":
-            {
-                var unsignedValue = unchecked((ulong)signedValue);
-                return unsignedValue is < char.MinValue or > char.MaxValue;
-            }
-
             case "ushort":
             case "UInt16":
             {
-                var unsignedValue = unchecked((ulong)signedValue);
-                return unsignedValue is < ushort.MinValue or > ushort.MaxValue;
+                managedTypeUnsigned = true;
+                managedIntegerSize = 2;
+                break;
             }
 
             case "uint":
             case "UInt32":
-            {
-                return false;
-            }
-
             case "nuint":
             case "UIntPtr":
             {
-                var unsignedValue = unchecked((ulong)signedValue);
-                return unsignedValue is < uint.MinValue or > uint.MaxValue;
+                // conservatively assume target machine is 32bit
+                managedTypeUnsigned = true;
+                managedIntegerSize = 4;
+                break;
             }
 
             case "ulong":
             case "UInt64":
             {
-                return false;
+                managedTypeUnsigned = true;
+                managedIntegerSize = 8;
+                break;
             }
 
             case "sbyte":
             case "SByte":
             {
-                return (signedValue < sbyte.MinValue) || (sbyte.MaxValue < signedValue) || (isNegative && isHex);
+                managedTypeUnsigned = false;
+                managedIntegerSize = 1;
+                break;
             }
 
             case "short":
             case "Int16":
             {
-                return (signedValue < short.MinValue) || (short.MaxValue < signedValue) || (isNegative && isHex);
+                managedTypeUnsigned = false;
+                managedIntegerSize = 2;
+                break;
             }
 
             case "int":
@@ -1716,19 +1876,45 @@ public sealed partial class PInvokeGenerator
             case "nint":
             case "IntPtr":
             {
-                return (signedValue < int.MinValue) || (int.MaxValue < signedValue) || (isNegative && isHex);
+                // conservatively assume target machine is 32bit
+                managedTypeUnsigned = false;
+                managedIntegerSize = 4;
+                break;
             }
 
             case "long":
             case "Int64":
             {
-                return (signedValue < long.MinValue) || (long.MaxValue < signedValue) || (isNegative && isHex);
+                managedTypeUnsigned = false;
+                managedIntegerSize = 8;
+                break;
             }
 
             default:
             {
                 return false;
             }
+        }
+
+        try
+        {
+            if (managedTypeUnsigned)
+            {
+                return isCXUnsigned
+                    ? managedIntegerSize < SizeOfUnsignedLiteral(unsignedValue)
+                    : !IsSignedLiteralFitUnsigned(managedIntegerSize, signedValue);
+            }
+            else
+            {
+                return isCXUnsigned
+                    ? !IsUnsignedLiteralFitSigned(managedIntegerSize, unsignedValue)
+                    : managedIntegerSize < SizeOfSignedLiteral(signedValue);
+            }
+        }
+        catch (ArgumentException)
+        {
+            // diagnostics collection unavailable here as a static method.
+            return false;
         }
     }
 
@@ -1821,9 +2007,11 @@ public sealed partial class PInvokeGenerator
         return remappedName.Contains('*', StringComparison.Ordinal);
     }
 
-    private static bool IsUnsigned(string typeName)
+    private static bool IsUnsigned(string typeName) => IsManagedIntegerTypeUnsigned(typeName) ?? false;
+
+    private static bool? IsManagedIntegerTypeUnsigned(string managedTypeName)
     {
-        switch (typeName)
+        switch (managedTypeName)
         {
             case "byte":
             case "Byte":
@@ -1837,7 +2025,7 @@ public sealed partial class PInvokeGenerator
             case "UInt64":
             case "UIntPtr":
             case "ushort":
-            case var _ when typeName.EndsWith('*'):
+            case var _ when managedTypeName.EndsWith('*'):
             {
                 return true;
             }
@@ -1857,7 +2045,7 @@ public sealed partial class PInvokeGenerator
 
             default:
             {
-                return false;
+                return null;
             }
         }
     }
@@ -1869,8 +2057,35 @@ public sealed partial class PInvokeGenerator
             CXType_Char_U or CXType_UChar or CXType_UShort or CXType_UInt or CXType_ULong or CXType_ULongLong => true,
             CXType_Char_S or CXType_SChar or CXType_Short or CXType_Int or CXType_Long or CXType_LongLong => false,
             CXType_Enum => IsCXUnsignedIntegralType(((EnumType)type).Decl.IntegerType),
-            CXType_Bool => true, // don't seem good
+            CXType_Bool => true, // does not correct though
             _ => throw new ArgumentException($"type passed ({type}) is not integral, bool, or enum.", nameof(type)),
         };
+    }
+
+    private static Type? TryGetUnderlyingIntegralType(Type type)
+    {
+        Type? desugarType;
+        if (IsType<BuiltinType>(null, type, out var builtin))
+        {
+            desugarType = builtin;
+        }
+        else if (IsType<EnumType>(null, type, out var edType))
+        {
+            desugarType = edType.Decl.IntegerType;
+        }
+        else
+        {
+            return null;
+        }
+
+        if (desugarType.IsIntegerType)
+        {
+            return desugarType;
+        }
+        else
+        {
+            Debug.Assert(!desugarType.IsEnumeralType);
+            return null;
+        }
     }
 }

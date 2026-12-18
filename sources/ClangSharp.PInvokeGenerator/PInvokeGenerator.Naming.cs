@@ -594,9 +594,12 @@ public sealed partial class PInvokeGenerator
 
     private string GetRemappedCursorName(NamedDecl namedDecl) => GetRemappedCursorName(namedDecl, out _, skipUsing: false);
 
-    private string GetRemappedCursorName(NamedDecl namedDecl, out string nativeTypeName, bool skipUsing)
+    private string GetRemappedCursorName(NamedDecl namedDecl, out string nativeTypeName, bool skipUsing) => GetRemappedCursorName(namedDecl, out nativeTypeName, skipUsing, out _);
+
+    private string GetRemappedCursorName(NamedDecl namedDecl, out string nativeTypeName, bool skipUsing, out bool wasRemapped)
     {
         nativeTypeName = GetCursorQualifiedName(namedDecl);
+        wasRemapped = false;
 
         // A `--remap-type` / `--remap-field` entry takes precedence over the general `--remap` so a
         // type and a field that share a name (legal in C, but not C#) can be disambiguated. These
@@ -619,7 +622,7 @@ public sealed partial class PInvokeGenerator
         }
 
         var name = nativeTypeName;
-        var remappedName = GetRemappedName(name, namedDecl, tryRemapOperatorName: true, out var wasRemapped, skipUsing);
+        var remappedName = GetRemappedName(name, namedDecl, tryRemapOperatorName: true, out wasRemapped, skipUsing);
 
         if (wasRemapped)
         {

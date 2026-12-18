@@ -41,9 +41,7 @@ public partial class PInvokeGenerator
             if (cxxRecordDecl is not null)
             {
                 cxxRecordGenerationContext = new(cxxRecordDecl);
-                var assertIsCxxContext = TryMatchMutableContext(out cxxContext);
-                Debug.Assert(assertIsCxxContext && cxxContext.IsValid);
-                cxxContext.UserData = cxxRecordGenerationContext;
+                InitializeContextForCurrentCursor(out cxxContext, cxxRecordGenerationContext);
                 hasVtbl = HasVtbl(cxxRecordDecl, out hasBaseVtbl);
 
                 if (HasVirtualBase(cxxRecordDecl))

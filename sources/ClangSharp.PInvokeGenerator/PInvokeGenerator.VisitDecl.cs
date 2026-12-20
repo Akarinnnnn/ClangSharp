@@ -927,13 +927,13 @@ public partial class PInvokeGenerator
         {
             if (funcDecl.DeclContext is { IsNamespace: true } or { IsTranslationUnit: true } or LinkageSpecDecl)
             {
-                var globalFunctionGenerated = _globalBodyEmittedFunctionMangledNames.Contains(GetCursorMangledName(funcDecl));
-                if (globalFunctionGenerated)
+                var globalFunctionNotGenerated = _globalBodyEmittedFunctionMangledNames.Add(GetCursorMangledName(funcDecl));
+                if (globalFunctionNotGenerated)
                 {
                     AddDiagnostic(DiagnosticLevel.Info, $"Global function with body (mangled name: {GetCursorMangledName(functionDecl)})" +
                         $" has already been generated. Skipping.", functionDecl);
                 }
-                return globalFunctionGenerated;
+                return !globalFunctionNotGenerated;
             }
             else if (funcDecl is CXXMethodDecl cxxMethod)
             {

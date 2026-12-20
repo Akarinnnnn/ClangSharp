@@ -364,7 +364,7 @@ internal sealed partial class CSharpOutputBuilder(string name, PInvokeGenerator 
             Write(attributePrefix);
         }
 
-        Write("NativeRecordLayoutDescAttribute");
+        Write("NativeRecordLayoutDesc");
         Write('(');
         // current platform defaults(windows/unix)
         Write(_generator.Config.GenerateUnixTypes ? "\"unix\", " : "\"windows\", ");
@@ -386,6 +386,10 @@ internal sealed partial class CSharpOutputBuilder(string name, PInvokeGenerator 
         if (hasPack)
         {
             Write(", " + layoutDesc.Pack);
+        }
+        else
+        {
+            Write(", -1");
         }
 
         Write(')');

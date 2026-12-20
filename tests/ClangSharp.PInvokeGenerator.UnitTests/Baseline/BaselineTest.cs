@@ -41,6 +41,7 @@ public abstract class BaselineTest : PInvokeGeneratorTest
             if (!variant.MatchesHost && !BaselineHarness.RunAllVariants)
             {
                 _ = data.Ignore($"{variant.Os} variant only runs on matching hosts");
+                data.RunState = NUnit.Framework.Interfaces.RunState.Skipped; // has less noise in dotnet test
             }
 
             yield return data;

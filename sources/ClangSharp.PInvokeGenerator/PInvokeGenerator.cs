@@ -2552,7 +2552,13 @@ public sealed partial class PInvokeGenerator : IDisposable
             // A C# enum member initializer must be implicitly convertible to the enum's underlying
             // type. The generator forces most enums to `int`, so an unsigned initializer expression
             // (e.g. `1U << 22`) is not implicitly convertible and needs an explicit cast to the
-            // underlying type to compile. Out-of-range values are handled by the unchecked path.
+            // underlying type to compile. Out-of-range values are handled by the unchecked path
+            // unless no mapping was provided to the enum decl
+
+            if (stmt is not ImplicitCastExpr { CastKind: CX_CastKind.CX_CK_IntegralCast } cast)
+            {
+                return false;
+            }
 
             if (stmt.DeclContext is not EnumDecl ed)
             {
@@ -2577,6 +2583,11 @@ public sealed partial class PInvokeGenerator : IDisposable
                         $" has incompatible sign to C++ underlying integer type (CXTypeKind: {enumUnderlyingCXType.Kind})." +
                         $" Generated code may unable to compile.", ecd);
 
+                return true;
+            }
+            else if (TryGetUnderlyingIntegralType(cast.SubExpr.Type) is Type subExprType
+                && managedTypeUnsigned != IsCXUnsignedIntegralType(subExprType))
+            {
                 return true;
             }
             else

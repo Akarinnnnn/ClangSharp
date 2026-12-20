@@ -175,7 +175,7 @@ public abstract class PInvokeGeneratorTest
 
             if (verifyDiagnostics is not null)
             {
-                Assert.That(() => verifyDiagnostics(pinvokeGenerator.Diagnostics), Throws.Nothing);
+                verifyDiagnostics(pinvokeGenerator.Diagnostics); 
             }
             else if (expectedDiagnostics is null)
             {

@@ -1,5 +1,6 @@
 // Copyright (c) .NET Foundation and Contributors. All Rights Reserved. Licensed under the MIT License (MIT). See License.md in the repository root for more information.
 
+using System.Linq;
 using System.Threading.Tasks;
 using NUnit.Framework;
 
@@ -76,6 +77,21 @@ void MyFunction(struct MyStruct* pStruct)
 ";
 
         return ValidateAsync(nameof(BasicTest), inputContents);
+    }
+
+    [Test]
+    public Task GlobalFunctionForwardDeclTest()
+    {
+        var cxxCode = @"void MyGlobalFunc(); // fwd decl
+
+void MyGlobalFunc() {} // method body
+";
+        return ValidateAsync(null, cxxCode, verifyDiagnostics: diags => {
+            Assert.That(diags, Has.Count.EqualTo(1));
+            Assert.That(diags.Single(), Has.Property(nameof(Diagnostic.Level)).EqualTo(DiagnosticLevel.Info)
+                // should not include mangled name
+                .And.Property(nameof(Diagnostic.Message)).Contains(" has already been generated. Skipping."));
+        });
     }
 
     [TestCase("%")]
